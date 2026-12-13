@@ -1,0 +1,167 @@
+name: Build, Auto-Tag & Release OryvexW+
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version-and-tag:
+    name: Sync Version & Auto-Tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync VERSION and create auto-tag
+        id: ver
+        run: |
+          git config user.name "oryvexofficial"
+          git config user.email "oryvex_official@proton.me"
+
+          BASE_VER=$(tr -d '[:space:]' < VERSION)
+          if [ -z "$BASE_VER" ]; then
+            BASE_VER="1.0.0"
+          fi
+
+          TAG="v${BASE_VER}"
+          BUMPED=false
+          while git rev-parse "$TAG" >/dev/null 2>&1; do
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VER"
+            PATCH=$((PATCH + 1))
+            BASE_VER="${MAJOR}.${MINOR}.${PATCH}"
+            TAG="v${BASE_VER}"
+            BUMPED=true
+          done
+
+          # Sync version into VERSION and versioncmd.go
+          printf "%s\n" "$BASE_VER" > VERSION
+          sed -i "s/const defaultVersion = \".*\"/const defaultVersion = \"${TAG}\"/" cmd/oryvexwplus/versioncmd.go
+
+          if [ "$BUMPED" = true ] || ! git diff --quiet; then
+            git add VERSION cmd/oryvexwplus/versioncmd.go
+            git commit -m "chore(release): sync version to ${TAG} [skip ci]"
+            git push origin main
+          fi
+
+          git tag -a "$TAG" -m "Release OryvexW+ ${TAG}"
+          git push origin "$TAG"
+
+          echo "version=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG}"
+
+  build:
+    name: Build (${{ matrix.goos }}-${{ matrix.goarch }})
+    needs: version-and-tag
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: arm64
+          - goos: windows
+            goarch: "386"
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      CGO_ENABLED: 0
+      TAG: ${{ needs.version-and-tag.outputs.tag }}
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version-and-tag.outputs.tag }}
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          check-latest: true
+
+      - name: Embed Windows icon resource
+        if: matrix.goos == 'windows'
+        run: |
+          go install github.com/akavel/rsrc@latest
+          ARCH="${{ matrix.goarch }}"
+          if [ "$ARCH" = "amd64" ] || [ "$ARCH" = "386" ]; then
+            "$(go env GOPATH)/bin/rsrc" -arch "$ARCH" -ico assets/icon.ico -o cmd/oryvexwplus/rsrc_windows_${ARCH}.syso
+          fi
+
+      - name: Build OryvexW+ binaries
+        run: |
+          OUT_DIR="dist/OryvexWPlus_${GOOS}-${GOARCH}"
+          mkdir -p "$OUT_DIR"
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then
+            EXT=".exe"
+          fi
+
+          LDFLAGS="-s -w -buildid= -checklinkname=0 -X main.version=${TAG}"
+          go build -v -trimpath -ldflags "$LDFLAGS" -o "${OUT_DIR}/oryvexwplus${EXT}" ./cmd/oryvexwplus
+          go build -v -trimpath -ldflags "$LDFLAGS" -o "${OUT_DIR}/oryvexwplus-scan${EXT}" ./cmd/oryvexwplus-scan
+
+          cp README.md LICENSE VERSION "${OUT_DIR}/"
+          (cd "$OUT_DIR" && zip -9r "../OryvexWPlus_${TAG}_${GOOS}-${GOARCH}.zip" .)
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OryvexWPlus_${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/OryvexWPlus_*.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [version-and-tag, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release_assets
+          sha256sum OryvexWPlus_*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version-and-tag.outputs.tag }}
+          name: OryvexW+ ${{ needs.version-and-tag.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## OryvexW+ ${{ needs.version-and-tag.outputs.tag }}
+
+            **WARP+ & Psiphon Anti-Censorship Engine** — featuring automatic multi-endpoint failover, faster DPI-bypass endpoint scanning, Germany (`DE`) default Psiphon exit, and a redesigned ANSI CLI.
+
+            ### Quick Start (Windows — Germany Exit)
+            ```cmd
+            oryvexwplus.exe --cfon --country DE --scan
+            ```
+          files: |
+            release_assets/OryvexWPlus_*.zip
+            release_assets/SHA256SUMS.txt
