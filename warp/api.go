@@ -120,11 +120,15 @@ func NewWarpAPI(l *slog.Logger) *WarpAPI {
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return tlsDialer.TLSDial(network, addr)
 		},
+		ResponseHeaderTimeout: 10 * time.Second,
 	}
 
 	return &WarpAPI{
-		l:      l,
-		client: &http.Client{Transport: transport},
+		l: l,
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   35 * time.Second,
+		},
 	}
 }
 

@@ -33,7 +33,19 @@ func LoadOrCreateIdentity(l *slog.Logger, path, license string) (*Identity, erro
 
 	i, err := LoadIdentity(path)
 	if err != nil {
-		l.Info("failed to load identity", "path", path, "error", err)
+		// Check for an existing legacy warp-plus identity on the same machine before calling the API.
+		legacyPath := filepath.Join(filepath.Dir(filepath.Dir(path)), "warp-plus", filepath.Base(path))
+		if legacyID, legacyErr := LoadIdentity(legacyPath); legacyErr == nil {
+			l.Info("migrated existing warp-plus identity", "from", legacyPath)
+			if mkErr := os.MkdirAll(path, os.ModePerm); mkErr == nil {
+				_ = saveIdentity(legacyID, path)
+			}
+			i = legacyID
+			err = nil
+		}
+	}
+	if err != nil {
+		l.Info("no cached identity found, registering new WARP identity", "path", path)
 		if err := os.RemoveAll(path); err != nil {
 			return nil, err
 		}
