@@ -10,8 +10,6 @@
 
 **High-Reliability Cloudflare WARP+ & Psiphon Anti-Censorship Proxy Engine**
 
-[![Release](https://img.shields.io/github/v/release/TernuxPJ/OryvexWPlus?color=00d4ff&style=for-the-badge)](https://github.com/TernuxPJ/OryvexWPlus/releases)
-[![Build](https://img.shields.io/github/actions/workflow/status/TernuxPJ/OryvexWPlus/release.yml?style=for-the-badge)](https://github.com/TernuxPJ/OryvexWPlus/actions)
 [![License](https://img.shields.io/github/license/TernuxPJ/OryvexWPlus?style=for-the-badge)](LICENSE)
 
 </div>

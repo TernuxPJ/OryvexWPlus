@@ -102,7 +102,7 @@ jobs:
       - name: Embed Windows icon resource
         if: matrix.goos == 'windows'
         run: |
-          go install github.com/akavel/rsrc@latest
+          env -u GOOS -u GOARCH go install github.com/akavel/rsrc@latest
           ARCH="${{ matrix.goarch }}"
           if [ "$ARCH" = "amd64" ] || [ "$ARCH" = "386" ]; then
             "$(go env GOPATH)/bin/rsrc" -arch "$ARCH" -ico assets/icon.ico -o cmd/oryvexwplus/rsrc_windows_${ARCH}.syso
