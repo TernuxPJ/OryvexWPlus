@@ -378,7 +378,12 @@ func (m *tuiModel) startTunnel() {
 			m.sendMsg(tunnelErrMsg{err: runErr})
 			return
 		}
-		m.sendMsg(tunnelEndMsg{})
+		// RunWarp returns nil once the tunnel is established and serving in background;
+		// wait until this tunnel context is canceled before marking it ended.
+		<-tCtx.Done()
+		if gen == m.tunnelGen {
+			m.sendMsg(tunnelEndMsg{})
+		}
 	}()
 }
 

@@ -41,7 +41,8 @@ type rootConfig struct {
 	wgConf   string
 	testUrl  string
 	config   string
-	noTUI    bool
+	tui      bool
+	sysProxy bool
 }
 
 func newRootCmd() *rootConfig {
@@ -144,9 +145,14 @@ func newRootCmd() *rootConfig {
 		Usage:     "path to JSON config file",
 	})
 	cfg.flags.AddFlag(ff.FlagConfig{
-		LongName: "no-tui",
-		Value:    ffval.NewValueDefault(&cfg.noTUI, false),
-		Usage:    "disable interactive full-screen TUI and use plain CLI logs",
+		LongName: "tui",
+		Value:    ffval.NewValueDefault(&cfg.tui, false),
+		Usage:    "launch interactive full-screen TUI dashboard",
+	})
+	cfg.flags.AddFlag(ff.FlagConfig{
+		LongName: "sys-proxy",
+		Value:    ffval.NewValueDefault(&cfg.sysProxy, false),
+		Usage:    "auto-enable Windows system SOCKS5 proxy while connected",
 	})
 	cfg.command = &ff.Command{
 		Name:      appName,
@@ -172,8 +178,17 @@ func (c *rootConfig) exec(ctx context.Context, args []string) error {
 		c.v4, c.v6 = true, true
 	}
 
+	// If launched with zero tunnel flags, default to Psiphon (DE) + Auto-Scan.
+	if !c.psiphon && !c.gool && c.wgConf == "" && c.endpoint == "" && !c.scan {
+		c.psiphon = true
+		if c.country == "" {
+			c.country = "DE"
+		}
+		c.scan = true
+	}
+
 	isTTY := isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
-	if !c.noTUI && isTTY {
+	if c.tui && isTTY {
 		return runInteractiveTUI(ctx, c)
 	}
 
@@ -211,7 +226,16 @@ func (c *rootConfig) exec(ctx context.Context, args []string) error {
 		WireguardConfig: c.wgConf,
 		Reserved:        c.reserved,
 		TestURL:         c.testUrl,
-		OnConnected:     printConnectedCard,
+		OnConnected: func(info app.ConnectedInfo) {
+			if c.sysProxy && sysProxySupported() {
+				if spErr := setSystemProxy(true, info.Bind.String()); spErr != nil {
+					l.Warn("failed to enable Windows system proxy", "err", spErr)
+				} else {
+					l.Info("Windows system proxy enabled", "socks", info.Bind.String())
+				}
+			}
+			printConnectedCard(info)
+		},
 	}
 
 	switch {
@@ -254,6 +278,10 @@ func (c *rootConfig) exec(ctx context.Context, args []string) error {
 	case err := <-errCh:
 		fatal(l, err)
 	case <-ctx.Done():
+		if c.sysProxy && sysProxySupported() {
+			_ = setSystemProxy(false, "")
+			l.Info("Windows system proxy disabled")
+		}
 		l.Info("shutting down OryvexW+...")
 	}
 

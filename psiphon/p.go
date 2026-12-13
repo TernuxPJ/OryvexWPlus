@@ -10,8 +10,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"sync"
-	"time"
 
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon"
 )
@@ -58,48 +56,15 @@ type NoticeEvent struct {
 	Timestamp string                 `json:"timestamp"`
 }
 
-var (
-	psiphonMu       sync.Mutex
-	activeCleanupCh chan struct{}
-)
-
-func waitPreviousShutdown(ctx context.Context) {
-	psiphonMu.Lock()
-	ch := activeCleanupCh
-	psiphonMu.Unlock()
-	if ch == nil {
-		return
-	}
-	select {
-	case <-ch:
-	case <-time.After(4 * time.Second):
-	case <-ctx.Done():
-	}
-}
-
 func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) error {
-	waitPreviousShutdown(ctx)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-
-	psiphonMu.Lock()
 	controllerCtx, cancel := context.WithCancel(ctx)
-	psiphon.SetNoticeWriter(io.Discard)
 	if err := config.Commit(true); err != nil {
 		cancel()
-		psiphonMu.Unlock()
 		return errors.New("config.Commit failed")
 	}
 
 	connected := make(chan struct{})
 	errored := make(chan error, 1)
-	controllerDone := make(chan struct{})
-	cleanupDone := make(chan struct{})
-	activeCleanupCh = cleanupDone
-
-	var connectOnce sync.Once
-	var lastServerLog time.Time
 
 	psiphon.SetNoticeWriter(psiphon.NewNoticeReceiver(
 		func(notice []byte) {
@@ -111,13 +76,6 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 			go func(event NoticeEvent) {
 				l.Debug("psiphon core notice", "type", event.Type, "data", event.Data)
 				switch event.Type {
-				case "ConnectingServer":
-					if time.Since(lastServerLog) > 3*time.Second {
-						lastServerLog = time.Now()
-						if proto, ok := event.Data["relayProtocol"].(string); ok {
-							l.Info("negotiating Psiphon relay", "protocol", proto)
-						}
-					}
 				case "EstablishTunnelTimeout":
 					select {
 					case errored <- errors.New("psiphon tunnel establishment timeout"):
@@ -125,7 +83,10 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 					}
 				case "Tunnels":
 					if count, ok := event.Data["count"].(float64); ok && count > 0 {
-						connectOnce.Do(func() { close(connected) })
+						select {
+						case connected <- struct{}{}:
+						default:
+						}
 					}
 				}
 			}(event)
@@ -133,18 +94,12 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 
 	if err := psiphon.OpenDataStore(config); err != nil {
 		cancel()
-		psiphon.SetNoticeWriter(io.Discard)
-		close(cleanupDone)
-		psiphonMu.Unlock()
 		return fmt.Errorf("failed to open psiphon data store: %w", err)
 	}
 
 	if err := psiphon.ImportEmbeddedServerEntries(controllerCtx, config, "", ""); err != nil {
 		cancel()
 		psiphon.CloseDataStore()
-		psiphon.SetNoticeWriter(io.Discard)
-		close(cleanupDone)
-		psiphonMu.Unlock()
 		return err
 	}
 
@@ -152,45 +107,29 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 	if err != nil {
 		cancel()
 		psiphon.CloseDataStore()
-		psiphon.SetNoticeWriter(io.Discard)
-		close(cleanupDone)
-		psiphonMu.Unlock()
 		return errors.New("psiphon.NewController failed")
 	}
 
 	go func() {
-		defer close(controllerDone)
 		controller.Run(controllerCtx)
 		select {
 		case errored <- errors.New("psiphon controller exited unexpectedly"):
 		default:
 		}
 	}()
-	psiphonMu.Unlock()
-
-	cleanup := func() {
-		cancel()
-		select {
-		case <-controllerDone:
-		case <-time.After(3 * time.Second):
-		}
-		psiphon.CloseDataStore()
-		psiphon.SetNoticeWriter(io.Discard)
-		close(cleanupDone)
-	}
 
 	select {
 	case <-connected:
-		go func() {
-			<-ctx.Done()
-			cleanup()
-		}()
 		return nil
 	case err := <-errored:
-		cleanup()
+		cancel()
+		psiphon.CloseDataStore()
+		psiphon.SetNoticeWriter(io.Discard)
 		return err
 	case <-ctx.Done():
-		cleanup()
+		cancel()
+		psiphon.CloseDataStore()
+		psiphon.SetNoticeWriter(io.Discard)
 		return ctx.Err()
 	}
 }
@@ -205,7 +144,7 @@ func RunPsiphon(ctx context.Context, l *slog.Logger, wgBind netip.AddrPort, dir 
 		host = "any"
 	}
 
-	timeout := 35
+	timeout := 90
 	config := psiphon.Config{
 		EgressRegion:                                 country,
 		ListenInterface:                              host,
