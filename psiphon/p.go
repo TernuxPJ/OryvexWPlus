@@ -134,7 +134,7 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 	}
 }
 
-func RunPsiphon(ctx context.Context, l *slog.Logger, wgBind netip.AddrPort, dir string, localSocksAddr netip.AddrPort, country string) error {
+func RunPsiphon(ctx context.Context, l *slog.Logger, wgBind netip.AddrPort, dir string, localSocksAddr netip.AddrPort, country string, timeoutSec int) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("unable to create psiphon cache dir: %w", err)
 	}
@@ -144,7 +144,10 @@ func RunPsiphon(ctx context.Context, l *slog.Logger, wgBind netip.AddrPort, dir 
 		host = "any"
 	}
 
-	timeout := 90
+	timeout := timeoutSec
+	if timeout <= 0 {
+		timeout = 90
+	}
 	config := psiphon.Config{
 		EgressRegion:                                 country,
 		ListenInterface:                              host,

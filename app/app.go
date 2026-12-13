@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"path"
+	"time"
 
 	"github.com/TernuxPJ/OryvexWPlus/iputils"
 	"github.com/TernuxPJ/OryvexWPlus/psiphon"
@@ -18,7 +19,7 @@ import (
 	"github.com/TernuxPJ/OryvexWPlus/wiresocks"
 )
 
-const singleMTU = 1330
+const singleMTU = 1280 // safe WireGuard MTU to avoid fragmentation & TCP resets
 const doubleMTU = 1280 // minimum mtu for IPv6, may cause frag reassembly somewhere
 
 type ConnectedInfo struct {
@@ -42,6 +43,12 @@ type WarpOptions struct {
 	WireguardConfig string
 	Reserved        string
 	TestURL         string
+	MTU             int
+	KeepAlive       int
+	Trick           string // "auto", "t1", "t2", "t0"
+	MaxRounds       int
+	Watchdog        bool
+	PsiphonTimeout  int
 	OnConnected     func(ConnectedInfo)
 }
 
@@ -64,7 +71,11 @@ func RunWarp(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
 
 	maxRounds := 1
 	if opts.Scan != nil {
-		maxRounds = 2
+		if opts.MaxRounds > 0 {
+			maxRounds = opts.MaxRounds
+		} else {
+			maxRounds = 5
+		}
 	}
 
 	var lastErr error
@@ -118,6 +129,11 @@ func RunWarp(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
 		if lastErr == nil {
 			return nil
 		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(1500 * time.Millisecond):
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -137,6 +153,10 @@ func connectFirstWorkingEndpoint(
 	endpoints []string,
 ) (*netstack.Net, *device.Device, string, error) {
 	tricks := []string{"t1", "t2", "t0"}
+	switch opts.Trick {
+	case "t1", "t2", "t0":
+		tricks = []string{opts.Trick}
+	}
 	var lastErr error
 
 	for idx, ep := range endpoints {
@@ -144,13 +164,21 @@ func connectFirstWorkingEndpoint(
 			return nil, nil, "", ctx.Err()
 		}
 		conf := generateWireguardConfig(ident)
-		conf.Interface.MTU = singleMTU
+		mtu := opts.MTU
+		if mtu < 1200 || mtu > 1500 {
+			mtu = singleMTU
+		}
+		conf.Interface.MTU = mtu
 		conf.Interface.DNS = []netip.Addr{opts.DnsAddr}
 
 		for i, peer := range conf.Peers {
 			peer.Endpoint = ep
 			peer.Trick = true
-			peer.KeepAlive = 5
+			ka := opts.KeepAlive
+			if ka <= 0 {
+				ka = 5
+			}
+			peer.KeepAlive = ka
 
 			if opts.Reserved != "" {
 				r, err := wiresocks.ParseReserved(opts.Reserved)
@@ -198,6 +226,51 @@ func connectFirstWorkingEndpoint(
 		lastErr = errors.New("no working WARP endpoint found")
 	}
 	return nil, nil, "", lastErr
+}
+
+
+// attachDeviceCleanup ensures WireGuard sockets close cleanly when ctx is canceled.
+func attachDeviceCleanup(ctx context.Context, dev *device.Device) {
+	if dev == nil {
+		return
+	}
+	go func() {
+		<-ctx.Done()
+		dev.BindClose()
+		dev.Close()
+	}()
+}
+
+// watchTunnelHealth periodically checks WARP connectivity and cancels sessionCancel after
+// 3 consecutive failures so RunWarp can automatically re-scan and heal the tunnel.
+func watchTunnelHealth(ctx context.Context, l *slog.Logger, tnet *netstack.Net, testURL string, onStall func()) {
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+	consecutiveFails := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			err := usermodeTunTest(probeCtx, l.With("probe", "keepalive"), tnet, testURL)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				consecutiveFails++
+				l.Warn("tunnel health probe failed", "failures", consecutiveFails, "err", err)
+				if consecutiveFails >= 3 {
+					l.Warn("tunnel stalled, triggering automatic failover reconnect")
+					onStall()
+					return
+				}
+			} else {
+				consecutiveFails = 0
+			}
+		}
+	}
 }
 
 func runWireguard(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
@@ -248,7 +321,7 @@ func runWireguard(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
 	if werr != nil {
 		return werr
 	}
-	_ = dev
+	attachDeviceCleanup(ctx, dev)
 
 	_, err = wiresocks.StartProxy(ctx, l, tnet, opts.Bind)
 	if err != nil {
@@ -315,7 +388,7 @@ func runWarpInWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoi
 	if err != nil {
 		return err
 	}
-	_ = dev1
+	attachDeviceCleanup(ctx, dev1)
 
 	innerEP := activeEP
 	if len(endpoints) > 1 && endpoints[1] != activeEP {
@@ -398,18 +471,23 @@ func runWarpWithPsiphon(ctx context.Context, l *slog.Logger, opts WarpOptions, e
 	if err != nil {
 		return err
 	}
-	_ = dev
+	attachDeviceCleanup(ctx, dev)
 
 	warpBind, err := wiresocks.StartProxy(ctx, l, tnet, netip.MustParseAddrPort("127.0.0.1:0"))
 	if err != nil {
 		return err
 	}
 
-	err = psiphon.RunPsiphon(ctx, l.With("subsystem", "psiphon"), warpBind, opts.CacheDir, opts.Bind, opts.Psiphon.Country)
+	err = psiphon.RunPsiphon(ctx, l.With("subsystem", "psiphon"), warpBind, opts.CacheDir, opts.Bind, opts.Psiphon.Country, opts.PsiphonTimeout)
 	if err != nil {
 		return fmt.Errorf("unable to run psiphon: %w", err)
 	}
 
+	if opts.Watchdog {
+		go watchTunnelHealth(ctx, l, tnet, opts.TestURL, func() {
+			l.Warn("WARP edge degraded; press [r] or restart if traffic slows")
+		})
+	}
 	if opts.OnConnected != nil {
 		opts.OnConnected(ConnectedInfo{
 			Mode:     "WARP+ -> Psiphon",

@@ -106,16 +106,26 @@ type (
 )
 
 type tuiSlogHandler struct {
-	send  func(tea.Msg)
-	attrs []slog.Attr
+	send    func(tea.Msg)
+	verbose bool
+	attrs   []slog.Attr
 }
 
 func (h *tuiSlogHandler) Enabled(_ context.Context, lvl slog.Level) bool {
+	if h.verbose {
+		return lvl >= slog.LevelDebug
+	}
 	return lvl >= slog.LevelInfo
 }
 
 func (h *tuiSlogHandler) Handle(_ context.Context, r slog.Record) error {
-	if r.Level == slog.LevelError && r.Message == "ping error" {
+	if !h.verbose && r.Level == slog.LevelError && r.Message == "ping error" {
+		return nil
+	}
+	if !h.verbose && r.Level == slog.LevelWarn && (strings.Contains(r.Message, "connection reset by peer") || strings.Contains(r.Message, "wsarecv:") || strings.Contains(r.Message, "use of closed network connection")) {
+		return nil
+	}
+	if false {
 		return nil
 	}
 	lvl := "INFO"
@@ -179,7 +189,7 @@ func (h *tuiSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	merged := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
 	merged = append(merged, h.attrs...)
 	merged = append(merged, attrs...)
-	return &tuiSlogHandler{send: h.send, attrs: merged}
+	return &tuiSlogHandler{send: h.send, verbose: h.verbose, attrs: merged}
 }
 
 func (h *tuiSlogHandler) WithGroup(_ string) slog.Handler { return h }
@@ -211,6 +221,16 @@ type tuiModel struct {
 	logs         []tuiLogEntry
 	scrollOffset int
 
+	settings           UserSettings
+	draftSettings      UserSettings
+	settingsOpen       bool
+	settingsTab        int
+	settingsCursor     int
+	settingsEditing    bool
+	settingsEditBuf    string
+	settingsBanner     string
+	pickerFromSettings bool
+
 	pickerOpen   bool
 	pickerQuery  string
 	pickerCursor int
@@ -232,40 +252,72 @@ func newTUIModel(ctx context.Context, cfg *rootConfig, progPtr **tea.Program, pr
 		cacheDir = "oryvexwplus_cache"
 	}
 
-	mode := "cfon"
+	s := loadSettings(cacheDir)
 	if cfg.gool {
-		mode = "gool"
-	} else if !cfg.psiphon && cfg.endpoint != "" {
-		mode = "warp"
+		s.Mode = "gool"
+	} else if cfg.psiphon {
+		s.Mode = "cfon"
+	} else if cfg.endpoint != "" {
+		s.Mode = "warp"
 	}
-	country := cfg.country
-	if country == "" {
-		country = "DE"
+	if cfg.country != "" {
+		s.Country = cfg.country
 	}
-	bind := cfg.bind
-	if bind == "" {
-		bind = "127.0.0.1:8086"
+	if cfg.bind != "" && cfg.bind != "127.0.0.1:8086" {
+		s.Bind = cfg.bind
 	}
-	dns := cfg.dns
-	if dns == "" {
-		dns = "1.1.1.1"
+	if cfg.dns != "" && cfg.dns != "1.1.1.1" {
+		s.DNS = cfg.dns
+	}
+	if cfg.endpoint != "" {
+		s.Endpoint = cfg.endpoint
+	}
+	if cfg.key != "" {
+		s.Key = cfg.key
+	}
+	if cfg.sysProxy {
+		s.SysProxy = true
+	}
+	if cfg.mtu >= 1200 && cfg.mtu <= 1500 {
+		s.MTU = cfg.mtu
+	}
+	if cfg.keepAlive > 0 {
+		s.KeepAlive = cfg.keepAlive
+	}
+	if cfg.trick != "" {
+		s.Trick = cfg.trick
+	}
+	if cfg.rounds > 0 {
+		s.MaxRounds = cfg.rounds
+	}
+	if cfg.psiphonTimeout > 0 {
+		s.PsiphonTimeout = cfg.psiphonTimeout
+	}
+	if cfg.noWatchdog {
+		s.Watchdog = false
+	}
+	if cfg.verbose {
+		s.Verbose = true
 	}
 
 	return &tuiModel{
-		ctx:      ctx,
-		cfg:      cfg,
-		cacheDir: cacheDir,
-		progMu:   progMu,
-		prog:     progPtr,
-		width:    96,
-		height:   28,
-		state:    "disconnected",
-		mode:     mode,
-		country:  country,
-		bind:     bind,
-		dns:      dns,
-		scan:     cfg.scan || (!cfg.psiphon && !cfg.gool && cfg.endpoint == ""),
-		logs:     make([]tuiLogEntry, 0, 200),
+		ctx:           ctx,
+		cfg:           cfg,
+		cacheDir:      cacheDir,
+		progMu:        progMu,
+		prog:          progPtr,
+		width:         96,
+		height:        28,
+		state:         "disconnected",
+		mode:          s.Mode,
+		country:       s.Country,
+		bind:          s.Bind,
+		dns:           s.DNS,
+		scan:          s.Scan,
+		sysProxy:      s.SysProxy,
+		settings:      s,
+		draftSettings: s,
+		logs:          make([]tuiLogEntry, 0, 200),
 	}
 }
 
@@ -287,6 +339,21 @@ func (m *tuiModel) addLocalLog(level, msg, meta string) {
 	})
 	if len(m.logs) > 300 {
 		m.logs = m.logs[len(m.logs)-300:]
+	}
+}
+
+func (m *tuiModel) applyAndSaveSettings(s UserSettings) {
+	m.settings = s
+	m.mode = s.Mode
+	m.country = s.Country
+	m.bind = s.Bind
+	m.dns = s.DNS
+	m.scan = s.Scan
+	m.sysProxy = s.SysProxy
+	if err := saveSettings(m.cacheDir, s); err != nil {
+		m.addLocalLog("WARN", "failed to save settings.json", err.Error())
+	} else {
+		m.addLocalLog("OK", "saved pro settings", fmt.Sprintf("mtu=%d  trick=%s  keepalive=%ds", s.MTU, s.Trick, s.KeepAlive))
 	}
 }
 
@@ -326,17 +393,30 @@ func (m *tuiModel) startTunnel() {
 		m.state = "connecting"
 	}
 
+	useV4, useV6 := true, true
+	switch m.settings.IPVersion {
+	case "v4":
+		useV6 = false
+	case "v6":
+		useV4 = false
+	}
 	opts := app.WarpOptions{
 		Bind:            bindAddrPort,
-		Endpoint:        m.cfg.endpoint,
-		License:         m.cfg.key,
+		Endpoint:        m.settings.Endpoint,
+		License:         m.settings.Key,
 		DnsAddr:         dnsAddr,
 		Gool:            m.mode == "gool",
 		FwMark:          m.cfg.fwmark,
 		WireguardConfig: m.cfg.wgConf,
 		Reserved:        m.cfg.reserved,
-		TestURL:         m.cfg.testUrl,
+		TestURL:         m.settings.TestURL,
 		CacheDir:        m.cacheDir,
+		MTU:             m.settings.MTU,
+		KeepAlive:       m.settings.KeepAlive,
+		Trick:           m.settings.Trick,
+		MaxRounds:       m.settings.MaxRounds,
+		Watchdog:        m.settings.Watchdog,
+		PsiphonTimeout:  m.settings.PsiphonTimeout,
 		OnConnected: func(info app.ConnectedInfo) {
 			m.sendMsg(connectedMsg(info))
 		},
@@ -344,16 +424,16 @@ func (m *tuiModel) startTunnel() {
 	if m.mode == "cfon" {
 		opts.Psiphon = &app.PsiphonOptions{Country: m.country}
 	}
-	if m.scan {
-		opts.Scan = &wiresocks.ScanOptions{V4: m.cfg.v4, V6: m.cfg.v6, MaxRTT: m.cfg.rtt}
+	if m.scan && m.settings.Endpoint == "" {
+		opts.Scan = &wiresocks.ScanOptions{V4: useV4, V6: useV6, MaxRTT: time.Duration(m.settings.MaxRTTMs) * time.Millisecond}
 	}
 	if opts.Endpoint == "" {
-		if ep, epErr := warp.RandomWarpEndpoint(m.cfg.v4, m.cfg.v6); epErr == nil {
+		if ep, epErr := warp.RandomWarpEndpoint(useV4, useV6); epErr == nil {
 			opts.Endpoint = ep.String()
 		}
 	}
 
-	logger := slog.New(&tuiSlogHandler{send: m.sendMsg})
+	logger := slog.New(&tuiSlogHandler{send: m.sendMsg, verbose: m.settings.Verbose})
 	m.addLocalLog("INFO", "initializing OryvexW+ engine", fmt.Sprintf("mode=%s  region=%s", m.modeDisplay(), m.country))
 
 	go func() {
@@ -540,6 +620,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 
+		if m.settingsOpen && !m.pickerOpen {
+			return m.handleSettingsKey(key)
+		}
+
 		if m.pickerOpen {
 			items := m.filteredCountries()
 			switch key {
@@ -561,6 +645,15 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.pickerOpen = false
 					m.pickerQuery = ""
 					m.pickerCursor = 0
+					if m.pickerFromSettings {
+						m.pickerFromSettings = false
+						m.draftSettings.Country = picked
+						m.draftSettings.Mode = "cfon"
+						return m, nil
+					}
+					m.settings.Country = picked
+					m.settings.Mode = "cfon"
+					_ = saveSettings(m.cacheDir, m.settings)
 					if picked == m.country && m.mode == "cfon" && (m.state == "connected" || m.state == "connecting" || m.state == "scanning") {
 						m.addLocalLog("INFO", "already targeting selected region", "country="+countryLabel(picked))
 						return m, nil
@@ -597,7 +690,19 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "r":
 			m.addLocalLog("INFO", "reconnecting tunnel...", "")
 			m.startTunnel()
+		case "o", "tab":
+			m.draftSettings = m.settings
+			m.draftSettings.Mode = m.mode
+			m.draftSettings.Country = m.country
+			m.draftSettings.Bind = m.bind
+			m.draftSettings.DNS = m.dns
+			m.draftSettings.Scan = m.scan
+			m.draftSettings.SysProxy = m.sysProxy
+			m.settingsBanner = ""
+			m.settingsEditing = false
+			m.settingsOpen = true
 		case "c":
+			m.pickerFromSettings = false
 			m.pickerOpen = true
 			m.pickerQuery = ""
 			m.pickerCursor = 0
@@ -805,16 +910,12 @@ func (m *tuiModel) renderCards(w int) string {
 	} else if m.state == "scanning" {
 		edgeTxt = "scanning clean IPs..."
 	}
-	scanTxt := valMuted.Render("OFF")
-	if m.scan {
-		scanTxt = valGreen.Render("ON (auto-failover)")
-	}
 
 	leftContent := strings.Join([]string{
 		lbl.Render("Mode") + valWhite.Render(m.modeDisplay()),
 		lbl.Render("Region") + valCyan.Render(regionTxt),
 		lbl.Render("WARP Edge") + valWhite.Render(edgeTxt),
-		lbl.Render("Scanner") + scanTxt,
+		lbl.Render("Engine") + valMuted.Render(fmt.Sprintf("MTU %d · %s · %ds KA", m.settings.MTU, m.settings.Trick, m.settings.KeepAlive)),
 	}, "\n")
 
 	proxyVal := valMuted.Render("socks5://" + m.bind)
@@ -951,6 +1052,7 @@ func (m *tuiModel) renderFooter(w int) string {
 	}
 	items := []string{
 		k("space", connLabel),
+		k("o", "settings"),
 		k("c", "country"),
 		k("m", "mode"),
 		k("s", "scan"),
@@ -1049,12 +1151,18 @@ func (m *tuiModel) View() string {
 	if w < 44 {
 		w = 44
 	}
+	if w > 120 {
+		w = 120
+	}
 	if h < 16 {
 		h = 16
 	}
 
 	if m.pickerOpen {
 		return m.renderCountryPicker(w, h)
+	}
+	if m.settingsOpen {
+		return m.renderSettingsModal(w, h)
 	}
 
 	header := m.renderHeader(w)

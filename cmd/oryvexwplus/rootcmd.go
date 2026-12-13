@@ -41,8 +41,14 @@ type rootConfig struct {
 	wgConf   string
 	testUrl  string
 	config   string
-	tui      bool
-	sysProxy bool
+	tui            bool
+	sysProxy       bool
+	mtu            int
+	keepAlive      int
+	trick          string
+	rounds         int
+	psiphonTimeout int
+	noWatchdog     bool
 }
 
 func newRootCmd() *rootConfig {
@@ -154,6 +160,36 @@ func newRootCmd() *rootConfig {
 		Value:    ffval.NewValueDefault(&cfg.sysProxy, false),
 		Usage:    "auto-enable Windows system SOCKS5 proxy while connected",
 	})
+	cfg.flags.AddFlag(ff.FlagConfig{
+		LongName: "mtu",
+		Value:    ffval.NewValueDefault(&cfg.mtu, 1280),
+		Usage:    "WireGuard MTU (1220-1420, default 1280)",
+	})
+	cfg.flags.AddFlag(ff.FlagConfig{
+		LongName: "keepalive",
+		Value:    ffval.NewValueDefault(&cfg.keepAlive, 5),
+		Usage:    "WireGuard persistent keepalive seconds (default 5)",
+	})
+	cfg.flags.AddFlag(ff.FlagConfig{
+		LongName: "trick",
+		Value:    ffval.NewValueDefault(&cfg.trick, "auto"),
+		Usage:    "DPI bypass trick: auto, t1, t2, or t0",
+	})
+	cfg.flags.AddFlag(ff.FlagConfig{
+		LongName: "rounds",
+		Value:    ffval.NewValueDefault(&cfg.rounds, 5),
+		Usage:    "max endpoint scan & failover rounds (default 5)",
+	})
+	cfg.flags.AddFlag(ff.FlagConfig{
+		LongName: "psiphon-timeout",
+		Value:    ffval.NewValueDefault(&cfg.psiphonTimeout, 90),
+		Usage:    "Psiphon handshake timeout in seconds (default 90)",
+	})
+	cfg.flags.AddFlag(ff.FlagConfig{
+		LongName: "no-watchdog",
+		Value:    ffval.NewValueDefault(&cfg.noWatchdog, false),
+		Usage:    "disable background 25s tunnel health watchdog",
+	})
 	cfg.command = &ff.Command{
 		Name:      appName,
 		ShortHelp: "OryvexW+ — WARP+ & Psiphon Anti-Censorship Proxy Engine",
@@ -226,6 +262,12 @@ func (c *rootConfig) exec(ctx context.Context, args []string) error {
 		WireguardConfig: c.wgConf,
 		Reserved:        c.reserved,
 		TestURL:         c.testUrl,
+		MTU:             c.mtu,
+		KeepAlive:       c.keepAlive,
+		Trick:           c.trick,
+		MaxRounds:       c.rounds,
+		Watchdog:        !c.noWatchdog,
+		PsiphonTimeout:  c.psiphonTimeout,
 		OnConnected: func(info app.ConnectedInfo) {
 			if c.sysProxy && sysProxySupported() {
 				if spErr := setSystemProxy(true, info.Bind.String()); spErr != nil {

@@ -53,7 +53,15 @@ func (h *OryvexHandler) Enabled(_ context.Context, lvl slog.Level) bool {
 
 func (h *OryvexHandler) Handle(_ context.Context, r slog.Record) error {
 	// Keep noisy per-IP scanner errors at debug level so the CLI stays crisp and readable.
-	if h.level > slog.LevelDebug && r.Level == slog.LevelError && r.Message == "ping error" {
+	if h.level > slog.LevelDebug {
+		if r.Level == slog.LevelError && r.Message == "ping error" {
+			return nil
+		}
+		if r.Level == slog.LevelWarn && (strings.Contains(r.Message, "connection reset by peer") || strings.Contains(r.Message, "wsarecv:") || strings.Contains(r.Message, "use of closed network connection")) {
+			return nil
+		}
+	}
+	if false {
 		return nil
 	}
 
