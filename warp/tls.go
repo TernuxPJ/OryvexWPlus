@@ -9,8 +9,8 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/avast/retry-go"
 	"github.com/TernuxPJ/OryvexWPlus/iputils"
+	"github.com/avast/retry-go"
 
 	"github.com/noql-net/certpool"
 	tls "github.com/refraction-networking/utls"
@@ -23,15 +23,15 @@ type Dialer struct {
 
 const (
 	utlsExtensionSNICurve uint16 = 0x15
-	dialTimeout                  = 5 * time.Second
-	handshakeTimeout             = 6 * time.Second
+	dialTimeout                  = 4 * time.Second
+	handshakeTimeout             = 4 * time.Second
 )
 
 // Real Cloudflare prefixes that serve api.cloudflareclient.com over HTTPS.
 var apiPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("141.101.113.0/24"),
 	netip.MustParsePrefix("162.159.137.0/24"),
 	netip.MustParsePrefix("162.159.138.0/24"),
+	netip.MustParsePrefix("141.101.113.0/24"),
 }
 
 func randomAPIIP() (netip.Addr, error) {
@@ -39,21 +39,62 @@ func randomAPIIP() (netip.Addr, error) {
 	return iputils.RandomIPFromPrefix(prefix)
 }
 
-// fragmentConn splits the very first Write (TLS ClientHello) into small TCP chunks
-// to bypass stateless SNI DPI inspection on api.cloudflareclient.com.
-type fragmentConn struct {
+// tlsRecordFragConn splits the very first TLS Handshake record (ClientHello)
+// into multiple valid TLS Handshake records (TLS Record Layer Fragmentation)
+// and sends each small record with TCP_NODELAY + short pacing to bypass SNI DPI.
+type tlsRecordFragConn struct {
 	net.Conn
 	done bool
 }
 
-func (f *fragmentConn) Write(b []byte) (int, error) {
-	if f.done || len(b) <= 16 {
+func (f *tlsRecordFragConn) Write(b []byte) (int, error) {
+	if f.done || len(b) <= 5 {
 		return f.Conn.Write(b)
 	}
 	f.done = true
 	if tc, ok := f.Conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+
+	// If this is a TLS Handshake record (0x16), split the handshake payload into
+	// multiple valid TLS records (10..20 bytes each) to defeat stateful SNI DPI.
+	if b[0] == 0x16 && len(b) > 5 {
+		recLen := int(b[3])<<8 | int(b[4])
+		if 5+recLen <= len(b) && recLen > 16 {
+			payload := b[5 : 5+recLen]
+			pos := 0
+			for pos < len(payload) {
+				chunkSize := 10 + rand.IntN(11) // 10..20 bytes
+				end := pos + chunkSize
+				if end > len(payload) {
+					end = len(payload)
+				}
+				part := payload[pos:end]
+				rec := make([]byte, 5+len(part))
+				rec[0] = 0x16
+				rec[1] = 0x03
+				rec[2] = 0x01
+				rec[3] = byte(len(part) >> 8)
+				rec[4] = byte(len(part))
+				copy(rec[5:], part)
+				if _, err := f.Conn.Write(rec); err != nil {
+					return 0, err
+				}
+				pos = end
+				if pos < len(payload) {
+					time.Sleep(8 * time.Millisecond)
+				}
+			}
+			if 5+recLen < len(b) {
+				if _, err := f.Conn.Write(b[5+recLen:]); err != nil {
+					return 0, err
+				}
+			}
+			return len(b), nil
+		}
+	}
+
+	// Fallback: raw TCP chunking
 	total := 0
 	const chunk = 12
 	for total < len(b) {
@@ -67,7 +108,7 @@ func (f *fragmentConn) Write(b []byte) (int, error) {
 			return total, err
 		}
 		if end < len(b) {
-			time.Sleep(10 * time.Millisecond)
+			time.Sleep(8 * time.Millisecond)
 		}
 	}
 	return total, nil
@@ -165,7 +206,7 @@ func dialPlain(network, targetAddr string, fragment bool) (net.Conn, error) {
 		return nil, err
 	}
 	if fragment {
-		return &fragmentConn{Conn: conn}, nil
+		return &tlsRecordFragConn{Conn: conn}, nil
 	}
 	return conn, nil
 }
@@ -220,7 +261,7 @@ func dialCurve(network, targetAddr, sni string, fragment bool) (net.Conn, error)
 	return utlsConn, nil
 }
 
-// TLSDial dials a TLS connection with ClientHello fragmentation and real Cloudflare API IP rotation.
+// TLSDial dials a TLS connection with TLS record-layer fragmentation and fast fallback.
 func (d *Dialer) TLSDial(network, addr string) (net.Conn, error) {
 	sni, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -229,7 +270,7 @@ func (d *Dialer) TLSDial(network, addr string) (net.Conn, error) {
 
 	var tlsConn net.Conn
 
-	dialWithRotation := func(label string, fn func(string, string, string) (net.Conn, error)) error {
+	dialWithRotation := func(label string, attempts uint, fn func(string, string, string) (net.Conn, error)) error {
 		d.l.Info("attempting TLS dial", "profile", label)
 		return retry.Do(
 			func() error {
@@ -245,8 +286,8 @@ func (d *Dialer) TLSDial(network, addr string) (net.Conn, error) {
 				tlsConn = conn
 				return nil
 			},
-			retry.Attempts(2),
-			retry.Delay(250*time.Millisecond),
+			retry.Attempts(attempts),
+			retry.Delay(150*time.Millisecond),
 			retry.DelayType(retry.FixedDelay),
 			retry.OnRetry(func(n uint, rErr error) {
 				d.l.Info("retrying TLS dial", "profile", label, "attempt", n+1, "error", rErr)
@@ -254,15 +295,12 @@ func (d *Dialer) TLSDial(network, addr string) (net.Conn, error) {
 		)
 	}
 
-	err = dialWithRotation("frag-chrome", func(n, t, s string) (net.Conn, error) { return dialChrome(n, t, s, true) })
+	err = dialWithRotation("tlsfrag-chrome", 2, func(n, t, s string) (net.Conn, error) { return dialChrome(n, t, s, true) })
 	if err != nil {
-		err = dialWithRotation("frag-sni-curve", func(n, t, s string) (net.Conn, error) { return dialCurve(n, t, s, true) })
+		err = dialWithRotation("tlsfrag-sni-curve", 1, func(n, t, s string) (net.Conn, error) { return dialCurve(n, t, s, true) })
 	}
 	if err != nil {
-		err = dialWithRotation("sni-curve", func(n, t, s string) (net.Conn, error) { return dialCurve(n, t, s, false) })
-	}
-	if err != nil {
-		d.l.Info("attempting direct fragmented TLS dial", "addr", addr)
+		d.l.Info("attempting direct TLS record-frag dial", "addr", addr)
 		tlsConn, err = dialChrome(network, addr, sni, true)
 	}
 	if err != nil {

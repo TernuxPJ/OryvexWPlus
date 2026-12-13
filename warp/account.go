@@ -143,3 +143,24 @@ func CreateIdentity(l *slog.Logger, warpAPI *WarpAPI, license string) (Identity,
 
 	return i, nil
 }
+
+// CreateAndSaveIdentityWithAPI registers and saves a fresh WARP identity using a caller-supplied WarpAPI
+// (for example, one routed through a temporary Psiphon bootstrap tunnel).
+func CreateAndSaveIdentityWithAPI(l *slog.Logger, path, license string, warpAPI *WarpAPI) (*Identity, error) {
+	l = l.With("subsystem", "warp/account")
+	if err := os.RemoveAll(path); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(path, os.ModePerm); err != nil {
+		return nil, err
+	}
+	i, err := CreateIdentity(l, warpAPI, license)
+	if err != nil {
+		return nil, err
+	}
+	if err := saveIdentity(i, path); err != nil {
+		return nil, err
+	}
+	l.Info("successfully registered warp identity via bootstrap")
+	return &i, nil
+}

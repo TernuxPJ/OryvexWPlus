@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"path"
 	"time"
@@ -98,7 +99,7 @@ func RunWarp(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
 			if round > 1 {
 				l.Warn("retrying with a fresh endpoint scan", "round", round)
 			}
-			ident, err := warp.LoadOrCreateIdentity(l, path.Join(opts.CacheDir, "primary"), opts.License)
+			ident, err := loadOrCreateIdentity(ctx, l, opts.CacheDir, "primary", opts.License)
 			if err != nil {
 				l.Error("couldn't load primary warp identity")
 				return err
@@ -372,7 +373,7 @@ func runWireguard(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
 }
 
 func runWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoints []string, onStall func()) error {
-	ident, err := warp.LoadOrCreateIdentity(l, path.Join(opts.CacheDir, "primary"), opts.License)
+	ident, err := loadOrCreateIdentity(ctx, l, opts.CacheDir, "primary", opts.License)
 	if err != nil {
 		l.Error("couldn't load primary warp identity")
 		return err
@@ -406,7 +407,7 @@ func runWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoints []
 }
 
 func runWarpInWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoints []string) error {
-	ident1, err := warp.LoadOrCreateIdentity(l, path.Join(opts.CacheDir, "primary"), opts.License)
+	ident1, err := loadOrCreateIdentity(ctx, l, opts.CacheDir, "primary", opts.License)
 	if err != nil {
 		l.Error("couldn't load primary warp identity")
 		return err
@@ -428,7 +429,7 @@ func runWarpInWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoi
 		return err
 	}
 
-	ident2, err := warp.LoadOrCreateIdentity(l, path.Join(opts.CacheDir, "secondary"), opts.License)
+	ident2, err := loadOrCreateIdentity(ctx, l, opts.CacheDir, "secondary", opts.License)
 	if err != nil {
 		l.Error("couldn't load secondary warp identity")
 		return err
@@ -489,7 +490,7 @@ func runWarpInWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoi
 }
 
 func runWarpWithPsiphon(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoints []string, onStall func()) error {
-	ident, err := warp.LoadOrCreateIdentity(l, path.Join(opts.CacheDir, "primary"), opts.License)
+	ident, err := loadOrCreateIdentity(ctx, l, opts.CacheDir, "primary", opts.License)
 	if err != nil {
 		l.Error("couldn't load primary warp identity")
 		return err
@@ -551,4 +552,49 @@ func generateWireguardConfig(i *warp.Identity) wiresocks.Configuration {
 			Reserved: [3]byte{clientID[0], clientID[1], clientID[2]},
 		}},
 	}
+}
+
+// loadOrCreateIdentity loads a cached WARP identity or registers a new one.
+// If direct registration to api.cloudflareclient.com is blocked by ISP DPI, it
+// automatically bootstraps a temporary direct Psiphon tunnel to register once,
+// caches wgcf-identity.json to disk, and shuts the bootstrap tunnel down cleanly.
+func loadOrCreateIdentity(ctx context.Context, l *slog.Logger, cacheDir, subDir, license string) (*warp.Identity, error) {
+	idPath := path.Join(cacheDir, subDir)
+	ident, err := warp.LoadOrCreateIdentity(l, idPath, license)
+	if err == nil {
+		return ident, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	l.Warn("direct WARP API blocked by ISP; bootstrapping registration via built-in Psiphon", "err", err)
+
+	ln, lErr := net.Listen("tcp", "127.0.0.1:0")
+	if lErr != nil {
+		return nil, fmt.Errorf("direct registration failed (%w); bootstrap port alloc failed: %v", err, lErr)
+	}
+	socksAddr := netip.MustParseAddrPort(ln.Addr().String())
+	_ = ln.Close()
+
+	bootCtx, bootCancel := context.WithTimeout(ctx, 75*time.Second)
+	defer bootCancel()
+
+	bootDir := path.Join(cacheDir, "psiphon-bootstrap")
+	if bErr := psiphon.RunPsiphonBootstrap(bootCtx, l, bootDir, socksAddr, 45); bErr != nil {
+		return nil, fmt.Errorf("direct registration failed (%w); Psiphon bootstrap failed: %v", err, bErr)
+	}
+
+	proxyAPI, pErr := warp.NewWarpAPIWithProxy(l, socksAddr)
+	if pErr != nil {
+		bootCancel()
+		return nil, pErr
+	}
+
+	ident, regErr := warp.CreateAndSaveIdentityWithAPI(l, idPath, license, proxyAPI)
+	bootCancel()
+	time.Sleep(350 * time.Millisecond)
+	if regErr != nil {
+		return nil, fmt.Errorf("WARP registration over Psiphon bootstrap failed: %w", regErr)
+	}
+	return ident, nil
 }

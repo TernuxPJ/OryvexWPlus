@@ -9,7 +9,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"time"
+
+	"golang.org/x/net/proxy"
 )
 
 const (
@@ -127,9 +130,34 @@ func NewWarpAPI(l *slog.Logger) *WarpAPI {
 		l: l,
 		client: &http.Client{
 			Transport: transport,
-			Timeout:   75 * time.Second,
+			Timeout:   35 * time.Second,
 		},
 	}
+}
+
+// NewWarpAPIWithProxy creates a WarpAPI client routed through a local SOCKS5 proxy
+// (used when direct WARP registration is blocked by ISP DPI and bootstrapped via Psiphon).
+func NewWarpAPIWithProxy(l *slog.Logger, socksAddr netip.AddrPort) (*WarpAPI, error) {
+	dialer, err := proxy.SOCKS5("tcp", socksAddr.String(), nil, proxy.Direct)
+	if err != nil {
+		return nil, fmt.Errorf("create socks5 dialer: %w", err)
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if cd, ok := dialer.(proxy.ContextDialer); ok {
+				return cd.DialContext(ctx, network, addr)
+			}
+			return dialer.Dial(network, addr)
+		},
+		ResponseHeaderTimeout: 15 * time.Second,
+	}
+	return &WarpAPI{
+		l: l,
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   35 * time.Second,
+		},
+	}, nil
 }
 
 func (w *WarpAPI) GetAccount(authToken, deviceID string) (IdentityAccount, error) {
