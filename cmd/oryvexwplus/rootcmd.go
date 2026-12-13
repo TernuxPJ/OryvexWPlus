@@ -47,6 +47,7 @@ type rootConfig struct {
 	rounds         int
 	psiphonTimeout int
 	noWatchdog     bool
+	proxy          string
 }
 
 func newRootCmd() *rootConfig {
@@ -183,6 +184,12 @@ func newRootCmd() *rootConfig {
 		Value:    ffval.NewValueDefault(&cfg.noWatchdog, false),
 		Usage:    "disable background 25s tunnel health watchdog",
 	})
+	cfg.flags.AddFlag(ff.FlagConfig{
+		ShortName: 'p',
+		LongName:  "proxy",
+		Value:     ffval.NewValueDefault(&cfg.proxy, ""),
+		Usage:     "proxy for WARP API registration (socks5://, socks4://, socks4a://, http://, https://)",
+	})
 	cfg.command = &ff.Command{
 		Name:      appName,
 		ShortHelp: "OryvexW+ — WARP+ & Psiphon Anti-Censorship Proxy Engine",
@@ -257,6 +264,7 @@ func (c *rootConfig) exec(ctx context.Context, args []string) error {
 		MaxRounds:       c.rounds,
 		Watchdog:        !c.noWatchdog,
 		PsiphonTimeout:  c.psiphonTimeout,
+		Proxy:           c.proxy,
 		OnConnected: func(info app.ConnectedInfo) {
 			if c.sysProxy && sysProxySupported() {
 				if spErr := setSystemProxy(true, info.Bind.String()); spErr != nil {
