@@ -1146,7 +1146,7 @@ func (m *tuiModel) renderCountryPicker(w, h int) string {
 }
 
 func (m *tuiModel) View() string {
-	w := m.width
+	w := m.width - 2
 	h := m.height
 	if w < 44 {
 		w = 44
