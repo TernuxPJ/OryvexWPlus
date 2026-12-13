@@ -27,14 +27,11 @@ const (
 	handshakeTimeout             = 6 * time.Second
 )
 
+// Real Cloudflare prefixes that serve api.cloudflareclient.com over HTTPS.
 var apiPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("162.159.192.0/24"),
-	netip.MustParsePrefix("162.159.193.0/24"),
-	netip.MustParsePrefix("162.159.195.0/24"),
-	netip.MustParsePrefix("188.114.96.0/24"),
-	netip.MustParsePrefix("188.114.97.0/24"),
 	netip.MustParsePrefix("141.101.113.0/24"),
-	netip.MustParsePrefix("104.16.0.0/16"),
+	netip.MustParsePrefix("162.159.137.0/24"),
+	netip.MustParsePrefix("162.159.138.0/24"),
 }
 
 func randomAPIIP() (netip.Addr, error) {
@@ -42,14 +39,47 @@ func randomAPIIP() (netip.Addr, error) {
 	return iputils.RandomIPFromPrefix(prefix)
 }
 
+// fragmentConn splits the very first Write (TLS ClientHello) into small TCP chunks
+// to bypass stateless SNI DPI inspection on api.cloudflareclient.com.
+type fragmentConn struct {
+	net.Conn
+	done bool
+}
+
+func (f *fragmentConn) Write(b []byte) (int, error) {
+	if f.done || len(b) <= 16 {
+		return f.Conn.Write(b)
+	}
+	f.done = true
+	if tc, ok := f.Conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	total := 0
+	const chunk = 12
+	for total < len(b) {
+		end := total + chunk
+		if end > len(b) {
+			end = len(b)
+		}
+		n, err := f.Conn.Write(b[total:end])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if end < len(b) {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return total, nil
+}
+
 // SNICurveExtension implements SNICurve (0x15) extension
 type SNICurveExtension struct {
 	*tls.GenericExtension
 	SNICurveLen int
-	WillPad     bool // set false to disable extension
+	WillPad     bool
 }
 
-// Len returns the length of the SNICurveExtension.
 func (e *SNICurveExtension) Len() int {
 	if e.WillPad {
 		return 4 + e.SNICurveLen
@@ -57,7 +87,6 @@ func (e *SNICurveExtension) Len() int {
 	return 0
 }
 
-// Read reads the SNICurveExtension.
 func (e *SNICurveExtension) Read(b []byte) (n int, err error) {
 	if !e.WillPad {
 		return 0, io.EOF
@@ -86,7 +115,7 @@ func spec(sni string) *tls.ClientHelloSpec {
 			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
 			tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-			tls.TLS_AES_128_GCM_SHA256, // tls 1.3
+			tls.TLS_AES_128_GCM_SHA256,
 			tls.FAKE_TLS_DHE_RSA_WITH_AES_256_CBC_SHA,
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
@@ -97,7 +126,7 @@ func spec(sni string) *tls.ClientHelloSpec {
 				WillPad:     true,
 			},
 			&tls.SupportedCurvesExtension{Curves: []tls.CurveID{tls.X25519, tls.CurveP256}},
-			&tls.SupportedPointsExtension{SupportedPoints: []byte{0}}, // uncompressed
+			&tls.SupportedPointsExtension{SupportedPoints: []byte{0}},
 			&tls.SessionTicketExtension{},
 			&tls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}},
 			&tls.SignatureAlgorithmsExtension{
@@ -119,89 +148,36 @@ func spec(sni string) *tls.ClientHelloSpec {
 				{Group: tls.CurveID(tls.GREASE_PLACEHOLDER), Data: []byte{0}},
 				{Group: tls.X25519},
 			}},
-			&tls.PSKKeyExchangeModesExtension{Modes: []uint8{1}}, // pskModeDHE
+			&tls.PSKKeyExchangeModesExtension{Modes: []uint8{1}},
 			&tls.SNIExtension{ServerName: sni},
 		},
 		GetSessionID: nil,
 	}
 }
 
-func makeTLSHelloPacketWithSNICurve(plainConn net.Conn, config *tls.Config, sni string) (*tls.UConn, error) {
-	utlsConn := tls.UClient(plainConn, config, tls.HelloCustom)
-	if err := utlsConn.ApplyPreset(spec(sni)); err != nil {
-		return nil, fmt.Errorf("uTlsConn.ApplyPreset() error: %w", err)
-	}
-	if err := plainConn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
-		return nil, err
-	}
-	if err := utlsConn.Handshake(); err != nil {
-		return nil, fmt.Errorf("uTlsConn.Handshake() error: %w", err)
-	}
-	_ = plainConn.SetDeadline(time.Time{})
-	return utlsConn, nil
-}
-
-func dialCurve(network string, targetAddr, sni string) (net.Conn, error) {
+func dialPlain(network, targetAddr string, fragment bool) (net.Conn, error) {
 	plainDialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 5 * time.Second,
 	}
-	plainConn, err := plainDialer.Dial(network, targetAddr)
+	conn, err := plainDialer.Dial(network, targetAddr)
 	if err != nil {
 		return nil, err
 	}
-	config := tls.Config{
+	if fragment {
+		return &fragmentConn{Conn: conn}, nil
+	}
+	return conn, nil
+}
+
+func dialChrome(network, targetAddr, sni string, fragment bool) (net.Conn, error) {
+	plainConn, err := dialPlain(network, targetAddr, fragment)
+	if err != nil {
+		return nil, err
+	}
+	tlsConfig := tls.Config{
 		ServerName: sni,
 		MinVersion: tls.VersionTLS12,
-		RootCAs:    certpool.Roots(),
-	}
-	tlsConn, handshakeErr := makeTLSHelloPacketWithSNICurve(plainConn, &config, sni)
-	if handshakeErr != nil {
-		_ = plainConn.Close()
-		return nil, handshakeErr
-	}
-	return tlsConn, nil
-}
-
-func dial2(network string, targetAddr, sni string) (net.Conn, error) {
-	plainDialer := &net.Dialer{
-		Timeout:   dialTimeout,
-		KeepAlive: 5 * time.Second,
-	}
-	plainConn, err := plainDialer.Dial(network, targetAddr)
-	if err != nil {
-		return nil, err
-	}
-	tlsConfig := tls.Config{
-		ServerName: sni,
-		MinVersion: tls.VersionTLS13,
-		RootCAs:    certpool.Roots(),
-	}
-	tlsConn := tls.Client(plainConn, &tlsConfig)
-	if err := plainConn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
-		_ = plainConn.Close()
-		return nil, err
-	}
-	if err := tlsConn.Handshake(); err != nil {
-		_ = plainConn.Close()
-		return nil, err
-	}
-	_ = plainConn.SetDeadline(time.Time{})
-	return tlsConn, nil
-}
-
-func dial3(network string, targetAddr, sni string) (net.Conn, error) {
-	plainDialer := &net.Dialer{
-		Timeout:   dialTimeout,
-		KeepAlive: 5 * time.Second,
-	}
-	plainConn, err := plainDialer.Dial(network, targetAddr)
-	if err != nil {
-		return nil, err
-	}
-	tlsConfig := tls.Config{
-		ServerName: sni,
-		MinVersion: tls.VersionTLS13,
 		RootCAs:    certpool.Roots(),
 	}
 	tlsConn := tls.UClient(plainConn, &tlsConfig, tls.HelloChrome_Auto)
@@ -217,7 +193,34 @@ func dial3(network string, targetAddr, sni string) (net.Conn, error) {
 	return tlsConn, nil
 }
 
-// TLSDial dials a TLS connection with strict handshake deadlines and multi-prefix IP rotation.
+func dialCurve(network, targetAddr, sni string, fragment bool) (net.Conn, error) {
+	plainConn, err := dialPlain(network, targetAddr, fragment)
+	if err != nil {
+		return nil, err
+	}
+	config := tls.Config{
+		ServerName: sni,
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    certpool.Roots(),
+	}
+	utlsConn := tls.UClient(plainConn, &config, tls.HelloCustom)
+	if err := utlsConn.ApplyPreset(spec(sni)); err != nil {
+		_ = plainConn.Close()
+		return nil, fmt.Errorf("uTlsConn.ApplyPreset() error: %w", err)
+	}
+	if err := plainConn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		_ = plainConn.Close()
+		return nil, err
+	}
+	if err := utlsConn.Handshake(); err != nil {
+		_ = plainConn.Close()
+		return nil, fmt.Errorf("uTlsConn.Handshake() error: %w", err)
+	}
+	_ = plainConn.SetDeadline(time.Time{})
+	return utlsConn, nil
+}
+
+// TLSDial dials a TLS connection with ClientHello fragmentation and real Cloudflare API IP rotation.
 func (d *Dialer) TLSDial(network, addr string) (net.Conn, error) {
 	sni, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -242,8 +245,8 @@ func (d *Dialer) TLSDial(network, addr string) (net.Conn, error) {
 				tlsConn = conn
 				return nil
 			},
-			retry.Attempts(3),
-			retry.Delay(300*time.Millisecond),
+			retry.Attempts(2),
+			retry.Delay(250*time.Millisecond),
 			retry.DelayType(retry.FixedDelay),
 			retry.OnRetry(func(n uint, rErr error) {
 				d.l.Info("retrying TLS dial", "profile", label, "attempt", n+1, "error", rErr)
@@ -251,16 +254,16 @@ func (d *Dialer) TLSDial(network, addr string) (net.Conn, error) {
 		)
 	}
 
-	err = dialWithRotation("sni-curve", dialCurve)
+	err = dialWithRotation("frag-chrome", func(n, t, s string) (net.Conn, error) { return dialChrome(n, t, s, true) })
 	if err != nil {
-		err = dialWithRotation("chrome-utls", dial3)
+		err = dialWithRotation("frag-sni-curve", func(n, t, s string) (net.Conn, error) { return dialCurve(n, t, s, true) })
 	}
 	if err != nil {
-		err = dialWithRotation("tls13-std", dial2)
+		err = dialWithRotation("sni-curve", func(n, t, s string) (net.Conn, error) { return dialCurve(n, t, s, false) })
 	}
 	if err != nil {
-		d.l.Info("attempting direct TLS dial fallback", "addr", addr)
-		tlsConn, err = dial3(network, addr, sni)
+		d.l.Info("attempting direct fragmented TLS dial", "addr", addr)
+		tlsConn, err = dialChrome(network, addr, sni, true)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("TLS dial failed: %w", err)

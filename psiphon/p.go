@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon"
 )
@@ -56,7 +58,30 @@ type NoticeEvent struct {
 	Timestamp string                 `json:"timestamp"`
 }
 
+var (
+	psiphonMu       sync.Mutex
+	activeCleanupCh chan struct{}
+)
+
+func waitPreviousShutdown(ctx context.Context) {
+	psiphonMu.Lock()
+	ch := activeCleanupCh
+	psiphonMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	case <-time.After(4 * time.Second):
+	case <-ctx.Done():
+	}
+}
+
 func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) error {
+	waitPreviousShutdown(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	controllerCtx, cancel := context.WithCancel(ctx)
 	if err := config.Commit(true); err != nil {
 		cancel()
@@ -65,6 +90,11 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 
 	connected := make(chan struct{})
 	errored := make(chan error, 1)
+	controllerDone := make(chan struct{})
+	cleanupDone := make(chan struct{})
+	psiphonMu.Lock()
+	activeCleanupCh = cleanupDone
+	psiphonMu.Unlock()
 
 	psiphon.SetNoticeWriter(psiphon.NewNoticeReceiver(
 		func(notice []byte) {
@@ -94,12 +124,14 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 
 	if err := psiphon.OpenDataStore(config); err != nil {
 		cancel()
+		close(cleanupDone)
 		return fmt.Errorf("failed to open psiphon data store: %w", err)
 	}
 
 	if err := psiphon.ImportEmbeddedServerEntries(controllerCtx, config, "", ""); err != nil {
 		cancel()
 		psiphon.CloseDataStore()
+		close(cleanupDone)
 		return err
 	}
 
@@ -107,10 +139,12 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 	if err != nil {
 		cancel()
 		psiphon.CloseDataStore()
+		close(cleanupDone)
 		return errors.New("psiphon.NewController failed")
 	}
 
 	go func() {
+		defer close(controllerDone)
 		controller.Run(controllerCtx)
 		select {
 		case errored <- errors.New("psiphon controller exited unexpectedly"):
@@ -118,18 +152,29 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 		}
 	}()
 
+	cleanup := func() {
+		cancel()
+		select {
+		case <-controllerDone:
+		case <-time.After(4 * time.Second):
+		}
+		psiphon.CloseDataStore()
+		psiphon.SetNoticeWriter(io.Discard)
+		close(cleanupDone)
+	}
+
 	select {
 	case <-connected:
+		go func() {
+			<-ctx.Done()
+			cleanup()
+		}()
 		return nil
 	case err := <-errored:
-		cancel()
-		psiphon.CloseDataStore()
-		psiphon.SetNoticeWriter(io.Discard)
+		cleanup()
 		return err
 	case <-ctx.Done():
-		cancel()
-		psiphon.CloseDataStore()
-		psiphon.SetNoticeWriter(io.Discard)
+		cleanup()
 		return ctx.Err()
 	}
 }

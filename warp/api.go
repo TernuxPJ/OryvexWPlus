@@ -127,7 +127,7 @@ func NewWarpAPI(l *slog.Logger) *WarpAPI {
 		l: l,
 		client: &http.Client{
 			Transport: transport,
-			Timeout:   35 * time.Second,
+			Timeout:   75 * time.Second,
 		},
 	}
 }
