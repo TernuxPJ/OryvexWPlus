@@ -14,7 +14,6 @@ import (
 	"github.com/TernuxPJ/OryvexWPlus/warp"
 	"github.com/TernuxPJ/OryvexWPlus/wiresocks"
 	"github.com/adrg/xdg"
-	"github.com/mattn/go-isatty"
 	"github.com/peterbourgon/ff/v4"
 	"github.com/peterbourgon/ff/v4/ffval"
 )
@@ -41,7 +40,6 @@ type rootConfig struct {
 	wgConf   string
 	testUrl  string
 	config   string
-	tui            bool
 	sysProxy       bool
 	mtu            int
 	keepAlive      int
@@ -151,11 +149,6 @@ func newRootCmd() *rootConfig {
 		Usage:     "path to JSON config file",
 	})
 	cfg.flags.AddFlag(ff.FlagConfig{
-		LongName: "tui",
-		Value:    ffval.NewValueDefault(&cfg.tui, false),
-		Usage:    "launch interactive full-screen TUI dashboard",
-	})
-	cfg.flags.AddFlag(ff.FlagConfig{
 		LongName: "sys-proxy",
 		Value:    ffval.NewValueDefault(&cfg.sysProxy, false),
 		Usage:    "auto-enable Windows system SOCKS5 proxy while connected",
@@ -223,10 +216,6 @@ func (c *rootConfig) exec(ctx context.Context, args []string) error {
 		c.scan = true
 	}
 
-	isTTY := isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
-	if c.tui && isTTY {
-		return runInteractiveTUI(ctx, c)
-	}
 
 	bindAddrPort, err := netip.ParseAddrPort(c.bind)
 	if err != nil {
@@ -250,7 +239,7 @@ func (c *rootConfig) exec(ctx context.Context, args []string) error {
 		modeLabel = "WARP-in-WARP (Gool)"
 	}
 
-	printBanner(resolvedVersion(), modeLabel, regionLabel, c.bind, c.scan)
+	printBanner(resolvedVersion(), modeLabel, regionLabel, c.bind, c.scan, c.mtu, c.trick, c.keepAlive, c.sysProxy)
 
 	opts := app.WarpOptions{
 		Bind:            bindAddrPort,

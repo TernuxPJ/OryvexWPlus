@@ -25,7 +25,26 @@ var (
 	cWhiteBold = color.New(color.FgHiWhite, color.Bold)
 )
 
-const boxInnerWidth = 66
+const cliWidth = 66
+
+var cliCountryNames = map[string]string{
+	"DE": "Germany", "US": "United States", "NL": "Netherlands", "GB": "United Kingdom",
+	"FR": "France", "FI": "Finland", "SE": "Sweden", "CH": "Switzerland",
+	"AT": "Austria", "CA": "Canada", "JP": "Japan", "SG": "Singapore",
+	"AU": "Australia", "BE": "Belgium", "ES": "Spain", "IT": "Italy",
+	"NO": "Norway", "PL": "Poland", "RO": "Romania", "CZ": "Czechia",
+	"DK": "Denmark", "IE": "Ireland", "IN": "India", "PT": "Portugal",
+}
+
+func formatRegion(code string) string {
+	if code == "" {
+		return "Nearest Edge"
+	}
+	if name, ok := cliCountryNames[code]; ok {
+		return fmt.Sprintf("%s (%s)", code, name)
+	}
+	return code
+}
 
 // OryvexHandler renders clean, color-coded terminal logs with Windows ANSI support.
 type OryvexHandler struct {
@@ -52,17 +71,15 @@ func (h *OryvexHandler) Enabled(_ context.Context, lvl slog.Level) bool {
 }
 
 func (h *OryvexHandler) Handle(_ context.Context, r slog.Record) error {
-	// Keep noisy per-IP scanner errors at debug level so the CLI stays crisp and readable.
 	if h.level > slog.LevelDebug {
 		if r.Level == slog.LevelError && r.Message == "ping error" {
 			return nil
 		}
-		if r.Level == slog.LevelWarn && (strings.Contains(r.Message, "connection reset by peer") || strings.Contains(r.Message, "wsarecv:") || strings.Contains(r.Message, "use of closed network connection")) {
+		if r.Level == slog.LevelWarn && (strings.Contains(r.Message, "connection reset by peer") ||
+			strings.Contains(r.Message, "wsarecv:") ||
+			strings.Contains(r.Message, "use of closed network connection")) {
 			return nil
 		}
-	}
-	if false {
-		return nil
 	}
 
 	h.mu.Lock()
@@ -98,7 +115,7 @@ func (h *OryvexHandler) Handle(_ context.Context, r slog.Record) error {
 		if a.Key == "" {
 			return
 		}
-		b.WriteString(fmt.Sprintf("  %s%s%s", cDim.Sprint(a.Key), cDim.Sprint("="), a.Value.String()))
+		b.WriteString(fmt.Sprintf("  %s%s%s", cDim.Sprint(a.Key), cDim.Sprint("="), cDim.Sprint(a.Value.String())))
 	}
 	for _, a := range h.attrs {
 		writeAttr(a)
@@ -147,118 +164,95 @@ func padRight(s string, width int) string {
 	return s + strings.Repeat(" ", width-n)
 }
 
-func printBanner(ver, mode, country, bind string, scan bool) {
-	out := color.Output
-	borderTop := "  ╭" + strings.Repeat("─", boxInnerWidth) + "╮"
-	borderMid := "  ├" + strings.Repeat("─", boxInnerWidth) + "┤"
-	borderBot := "  ╰" + strings.Repeat("─", boxInnerWidth) + "╯"
-
-	logoLines := []string{
-		`  ___   ____ __   __ __     __ _____ __  __  __        __   _  `,
-		` / _ \ |  _ \\ \ / / \ \   / /| ____|\ \/ /  \ \      / / _| |_`,
-		`| | | || |_) |\ V /   \ \ / / |  _|   \  /    \ \ /\ / / |_   _|`,
-		`| |_| ||  _ <  | |     \ V /  | |___  /  \     \ V  V /    |_| `,
-		` \___/ |_| \_\ |_|      \_/   |_____|/_/\_\     \_/\_/         `,
+func printBoxRow(out io.Writer, border *color.Color, leftPlain, leftStyled, rightPlain, rightStyled string) {
+	gap := cliWidth - 4 - utf8.RuneCountInString(leftPlain) - utf8.RuneCountInString(rightPlain)
+	if gap < 2 {
+		gap = 2
 	}
+	fmt.Fprintf(out, "  %s  %s%s%s  %s\n",
+		border.Sprint("│"),
+		leftStyled,
+		strings.Repeat(" ", gap),
+		rightStyled,
+		border.Sprint("│"),
+	)
+}
+
+func printBanner(ver, mode, country, bind string, scan bool, mtu int, trick string, keepAlive int, sysProxy bool) {
+	out := color.Output
+	top := "  ╭" + strings.Repeat("─", cliWidth) + "╮"
+	mid := "  ├" + strings.Repeat("─", cliWidth) + "┤"
+	bot := "  ╰" + strings.Repeat("─", cliWidth) + "╯"
 
 	fmt.Fprintln(out)
-	cCyanBold.Fprintln(out, borderTop)
-	for _, line := range logoLines {
-		fmt.Fprintf(out, "  %s%s%s\n",
-			cCyanBold.Sprint("│"),
-			cCyanBold.Sprint(padCenter(line, boxInnerWidth)),
-			cCyanBold.Sprint("│"),
-		)
-	}
+	cCyanBold.Fprintln(out, top)
 
-	// Subtitle bar inside the card
-	subPlain := fmt.Sprintf("OryvexW+ %s  •  WARP+ & Psiphon Anti-Censorship", ver)
-	subPad := boxInnerWidth - utf8.RuneCountInString(subPlain)
-	if subPad < 0 {
-		subPad = 0
-	}
-	subLeft := subPad / 2
-	subRight := subPad - subLeft
-	cDim.Fprintln(out, borderMid)
-	fmt.Fprintf(out, "  %s%s%s %s  %s  %s%s%s\n",
-		cDim.Sprint("│"),
-		strings.Repeat(" ", subLeft),
-		cWhiteBold.Sprint("OryvexW+"),
-		cBlueBold.Sprint(ver),
-		cDim.Sprint("•"),
-		cDim.Sprint("WARP+ & Psiphon Anti-Censorship"),
-		strings.Repeat(" ", subRight),
-		cDim.Sprint("│"),
-	)
-	cDim.Fprintln(out, borderMid)
+	brandPlain := fmt.Sprintf("◈ ORYVEXW+  %s", ver)
+	brandStyled := cCyanBold.Sprint("◈ ORYVEXW+") + "  " + cBlueBold.Sprint(ver)
+	tagPlain := "WARP+ & Psiphon Anti-Censorship"
+	tagStyled := cDim.Sprint(tagPlain)
+	printBoxRow(out, cCyanBold, brandPlain, brandStyled, tagPlain, tagStyled)
+
+	cDim.Fprintln(out, mid)
 
 	// Row 1: Mode & Region
-	regionVal := "Auto"
-	if country != "" {
-		regionVal = country
-	}
-	row1LeftPlain := fmt.Sprintf("  %-8s %s", "Mode", mode)
-	row1RightPlain := fmt.Sprintf("%-8s %s", "Region", regionVal)
-	row1Gap := boxInnerWidth - utf8.RuneCountInString(row1LeftPlain) - utf8.RuneCountInString(row1RightPlain) - 2
-	if row1Gap < 2 {
-		row1Gap = 2
-	}
-	fmt.Fprintf(out, "  %s  %s %s%s%s %s  %s\n",
-		cDim.Sprint("│"),
-		cDim.Sprint(padRight("Mode", 8)),
-		cWhiteBold.Sprint(mode),
-		strings.Repeat(" ", row1Gap),
-		cDim.Sprint(padRight("Region", 8)),
-		cCyanBold.Sprint(regionVal),
-		cDim.Sprint("│"),
-	)
+	regStr := formatRegion(country)
+	l1Plain := fmt.Sprintf("%-8s %s", "Mode", mode)
+	l1Styled := cDim.Sprint(padRight("Mode", 8)) + " " + cWhiteBold.Sprint(mode)
+	r1Plain := fmt.Sprintf("%-8s %s", "Region", regStr)
+	r1Styled := cDim.Sprint(padRight("Region", 8)) + " " + cCyanBold.Sprint(regStr)
+	printBoxRow(out, cDim, l1Plain, l1Styled, r1Plain, r1Styled)
 
 	// Row 2: Bind & Scanner
-	scanText := "off"
-	scanStyled := cDim.Sprint(scanText)
+	scanTxt := "off"
+	scanStyled := cDim.Sprint(scanTxt)
 	if scan {
-		scanText = "auto-scan + failover"
-		scanStyled = cGreenBold.Sprint(scanText)
+		scanTxt = "auto-scan + failover"
+		scanStyled = cGreenBold.Sprint(scanTxt)
 	}
-	row2LeftPlain := fmt.Sprintf("  %-8s %s", "Bind", bind)
-	row2RightPlain := fmt.Sprintf("%-8s %s", "Scanner", scanText)
-	row2Gap := boxInnerWidth - utf8.RuneCountInString(row2LeftPlain) - utf8.RuneCountInString(row2RightPlain) - 2
-	if row2Gap < 2 {
-		row2Gap = 2
-	}
-	fmt.Fprintf(out, "  %s  %s %s%s%s %s  %s\n",
-		cDim.Sprint("│"),
-		cDim.Sprint(padRight("Bind", 8)),
-		cWhiteBold.Sprint(bind),
-		strings.Repeat(" ", row2Gap),
-		cDim.Sprint(padRight("Scanner", 8)),
-		scanStyled,
-		cDim.Sprint("│"),
-	)
+	l2Plain := fmt.Sprintf("%-8s %s", "Bind", bind)
+	l2Styled := cDim.Sprint(padRight("Bind", 8)) + " " + cWhiteBold.Sprint(bind)
+	r2Plain := fmt.Sprintf("%-8s %s", "Scanner", scanTxt)
+	r2Styled := cDim.Sprint(padRight("Scanner", 8)) + " " + scanStyled
+	printBoxRow(out, cDim, l2Plain, l2Styled, r2Plain, r2Styled)
 
-	cDim.Fprintln(out, borderBot)
+	// Row 3: Engine & System Proxy
+	engTxt := fmt.Sprintf("MTU %d · %s · %ds KA", mtu, trick, keepAlive)
+	spTxt := "off (--sys-proxy)"
+	spStyled := cDim.Sprint(spTxt)
+	if sysProxy {
+		spTxt = "auto-enable (Win)"
+		spStyled = cGreenBold.Sprint(spTxt)
+	}
+	l3Plain := fmt.Sprintf("%-8s %s", "Engine", engTxt)
+	l3Styled := cDim.Sprint(padRight("Engine", 8)) + " " + cDim.Sprint(engTxt)
+	r3Plain := fmt.Sprintf("%-8s %s", "Proxy", spTxt)
+	r3Styled := cDim.Sprint(padRight("Proxy", 8)) + " " + spStyled
+	printBoxRow(out, cDim, l3Plain, l3Styled, r3Plain, r3Styled)
+
+	cDim.Fprintln(out, bot)
 	fmt.Fprintln(out)
 }
 
 func printConnectedCard(info app.ConnectedInfo) {
 	out := color.Output
-	borderTop := "  ╭" + strings.Repeat("─", boxInnerWidth) + "╮"
-	borderMid := "  ├" + strings.Repeat("─", boxInnerWidth) + "┤"
-	borderBot := "  ╰" + strings.Repeat("─", boxInnerWidth) + "╯"
+	top := "  ╭" + strings.Repeat("─", cliWidth) + "╮"
+	mid := "  ├" + strings.Repeat("─", cliWidth) + "┤"
+	bot := "  ╰" + strings.Repeat("─", cliWidth) + "╯"
 
 	fmt.Fprintln(out)
-	cGreenBold.Fprintln(out, borderTop)
+	cGreenBold.Fprintln(out, top)
 	fmt.Fprintf(out, "  %s%s%s\n",
 		cGreenBold.Sprint("│"),
-		cGreenBold.Sprint(padCenter("●  ORYVEXW+ TUNNEL CONNECTED", boxInnerWidth)),
+		cGreenBold.Sprint(padCenter("●  ORYVEXW+ TUNNEL CONNECTED", cliWidth)),
 		cGreenBold.Sprint("│"),
 	)
-	cGreenBold.Fprintln(out, borderMid)
+	cGreenBold.Fprintln(out, mid)
 
 	printRow := func(label, val string, valColor *color.Color) {
 		lbl := padRight(label, 14)
 		used := 2 + 14 + 1 + utf8.RuneCountInString(val)
-		pad := boxInnerWidth - used
+		pad := cliWidth - used
 		if pad < 0 {
 			pad = 0
 		}
@@ -273,7 +267,7 @@ func printConnectedCard(info app.ConnectedInfo) {
 
 	printRow("Mode", info.Mode, cWhiteBold)
 	if info.Country != "" {
-		printRow("Exit Region", info.Country, cCyanBold)
+		printRow("Exit Region", formatRegion(info.Country), cCyanBold)
 	}
 	if info.Endpoint != "" {
 		printRow("WARP Edge", info.Endpoint, cWhiteBold)
@@ -282,6 +276,6 @@ func printConnectedCard(info app.ConnectedInfo) {
 	if info.HasHTTP {
 		printRow("HTTP Proxy", "http://"+info.Bind.String(), cGreenBold)
 	}
-	cGreenBold.Fprintln(out, borderBot)
-	fmt.Fprintf(out, "  %s\n\n", cDim.Sprint("Press Ctrl+C to disconnect and exit."))
+	cGreenBold.Fprintln(out, bot)
+	fmt.Fprintf(out, "  %s\n\n", cDim.Sprint("Ready for traffic. Press Ctrl+C to disconnect and exit."))
 }
