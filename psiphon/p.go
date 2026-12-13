@@ -58,6 +58,7 @@ type NoticeEvent struct {
 
 func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) error {
 	controllerCtx, cancel := context.WithCancel(ctx)
+	psiphon.SetNoticeWriter(io.Discard)
 	if err := config.Commit(true); err != nil {
 		cancel()
 		return errors.New("config.Commit failed")

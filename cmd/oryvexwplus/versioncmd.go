@@ -9,7 +9,7 @@ import (
 	"github.com/peterbourgon/ff/v4"
 )
 
-const defaultVersion = "v1.0.2"
+const defaultVersion = "v1.0.0"
 
 var version string = ""
 

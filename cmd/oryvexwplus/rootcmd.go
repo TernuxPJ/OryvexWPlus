@@ -14,6 +14,7 @@ import (
 	"github.com/TernuxPJ/OryvexWPlus/warp"
 	"github.com/TernuxPJ/OryvexWPlus/wiresocks"
 	"github.com/adrg/xdg"
+	"github.com/mattn/go-isatty"
 	"github.com/peterbourgon/ff/v4"
 	"github.com/peterbourgon/ff/v4/ffval"
 )
@@ -40,6 +41,7 @@ type rootConfig struct {
 	wgConf   string
 	testUrl  string
 	config   string
+	noTUI    bool
 }
 
 func newRootCmd() *rootConfig {
@@ -141,6 +143,11 @@ func newRootCmd() *rootConfig {
 		Value:     ffval.NewValueDefault(&cfg.config, ""),
 		Usage:     "path to JSON config file",
 	})
+	cfg.flags.AddFlag(ff.FlagConfig{
+		LongName: "no-tui",
+		Value:    ffval.NewValueDefault(&cfg.noTUI, false),
+		Usage:    "disable interactive full-screen TUI and use plain CLI logs",
+	})
 	cfg.command = &ff.Command{
 		Name:      appName,
 		ShortHelp: "OryvexW+ — WARP+ & Psiphon Anti-Censorship Proxy Engine",
@@ -163,6 +170,11 @@ func (c *rootConfig) exec(ctx context.Context, args []string) error {
 
 	if !c.v4 && !c.v6 {
 		c.v4, c.v6 = true, true
+	}
+
+	isTTY := isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
+	if !c.noTUI && isTTY {
+		return runInteractiveTUI(ctx, c)
 	}
 
 	bindAddrPort, err := netip.ParseAddrPort(c.bind)
