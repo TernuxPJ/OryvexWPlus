@@ -65,17 +65,22 @@ func countryLabel(code string) string {
 }
 
 var (
-	colBorder       = lipgloss.Color("#2A3447")
+	colBorder       = lipgloss.Color("#263145")
 	colBorderActive = lipgloss.Color("#00D4FF")
 	colAccent       = lipgloss.Color("#00D4FF")
+	colAccentBg     = lipgloss.Color("#0B2239")
 	colIndigo       = lipgloss.Color("#818CF8")
 	colGreen        = lipgloss.Color("#22C55E")
+	colGreenBg      = lipgloss.Color("#0A2618")
 	colAmber        = lipgloss.Color("#F59E0B")
+	colAmberBg      = lipgloss.Color("#261B0A")
 	colRed          = lipgloss.Color("#EF4444")
+	colRedBg        = lipgloss.Color("#2B1115")
 	colText         = lipgloss.Color("#E2E8F0")
 	colMuted        = lipgloss.Color("#64748B")
 	colSubtle       = lipgloss.Color("#94A3B8")
-	colSelectBg     = lipgloss.Color("#162338")
+	colKeyBg        = lipgloss.Color("#162033")
+	colSelectBg     = lipgloss.Color("#142640")
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -93,7 +98,11 @@ type (
 	connectedMsg app.ConnectedInfo
 	tunnelErrMsg struct{ err error }
 	tunnelEndMsg struct{}
-	stateHintMsg string
+	stageMsg     struct {
+		stage    int // 0=idle, 1=identity, 2=warp, 3=psiphon, 4=connected
+		state    string
+		endpoint string
+	}
 )
 
 type tuiSlogHandler struct {
@@ -126,23 +135,35 @@ func (h *tuiSlogHandler) Handle(_ context.Context, r slog.Record) error {
 	}
 
 	var parts []string
-	for _, a := range h.attrs {
-		if a.Key != "" {
-			parts = append(parts, fmt.Sprintf("%s=%s", a.Key, a.Value.String()))
+	var foundEndpoint string
+	collect := func(a slog.Attr) {
+		if a.Key == "" {
+			return
+		}
+		v := a.Value.String()
+		parts = append(parts, fmt.Sprintf("%s=%s", a.Key, v))
+		if a.Key == "primary" || a.Key == "endpoint" {
+			foundEndpoint = v
 		}
 	}
+	for _, a := range h.attrs {
+		collect(a)
+	}
 	r.Attrs(func(a slog.Attr) bool {
-		if a.Key != "" {
-			parts = append(parts, fmt.Sprintf("%s=%s", a.Key, a.Value.String()))
-		}
+		collect(a)
 		return true
 	})
 
 	low := strings.ToLower(r.Message)
-	if strings.Contains(low, "scanner mode") || strings.Contains(low, "retrying with a fresh endpoint scan") {
-		h.send(stateHintMsg("scanning"))
-	} else if strings.Contains(low, "connecting to warp") || strings.Contains(low, "starting psiphon") {
-		h.send(stateHintMsg("connecting"))
+	switch {
+	case strings.Contains(low, "loaded warp identity") || strings.Contains(low, "migrated existing"):
+		h.send(stageMsg{stage: 2, state: "scanning"})
+	case strings.Contains(low, "scanner mode") || strings.Contains(low, "fresh endpoint scan"):
+		h.send(stageMsg{stage: 2, state: "scanning"})
+	case strings.Contains(low, "selected warp endpoints") || strings.Contains(low, "connecting to warp"):
+		h.send(stageMsg{stage: 2, state: "connecting", endpoint: foundEndpoint})
+	case strings.Contains(low, "starting psiphon") || strings.Contains(low, "negotiating psiphon"):
+		h.send(stageMsg{stage: 3, state: "connecting"})
 	}
 
 	h.send(logMsg{
@@ -164,16 +185,17 @@ func (h *tuiSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 func (h *tuiSlogHandler) WithGroup(_ string) slog.Handler { return h }
 
 type tuiModel struct {
-	ctx        context.Context
-	cfg        *rootConfig
-	cacheDir   string
-	progMu     *sync.Mutex
-	prog       **tea.Program
+	ctx      context.Context
+	cfg      *rootConfig
+	cacheDir string
+	progMu   *sync.Mutex
+	prog     **tea.Program
 
 	width  int
 	height int
 
 	state       string // disconnected, scanning, connecting, connected, error
+	stage       int    // 0=idle, 1=identity, 2=warp, 3=psiphon, 4=connected
 	mode        string // cfon, warp, gool
 	country     string
 	bind        string
@@ -182,17 +204,19 @@ type tuiModel struct {
 	sysProxy    bool
 	endpoint    string
 	lastError   string
+	startedAt   time.Time
 	connectedAt time.Time
 	spinIdx     int
 
 	logs         []tuiLogEntry
-	scrollOffset int // 0 = pinned to bottom (live)
+	scrollOffset int
 
 	pickerOpen   bool
 	pickerQuery  string
 	pickerCursor int
 
 	tunnelCancel context.CancelFunc
+	tunnelDone   chan struct{}
 	tunnelGen    int
 }
 
@@ -267,7 +291,7 @@ func (m *tuiModel) addLocalLog(level, msg, meta string) {
 }
 
 func (m *tuiModel) startTunnel() {
-	m.stopTunnel(false)
+	prevDone := m.stopTunnel(false)
 
 	bindAddrPort, err := netip.ParseAddrPort(m.bind)
 	if err != nil {
@@ -285,13 +309,17 @@ func (m *tuiModel) startTunnel() {
 	}
 
 	tCtx, cancel := context.WithCancel(m.ctx)
+	doneCh := make(chan struct{})
 	m.tunnelCancel = cancel
+	m.tunnelDone = doneCh
 	m.tunnelGen++
 	gen := m.tunnelGen
 
 	m.endpoint = ""
 	m.lastError = ""
 	m.connectedAt = time.Time{}
+	m.startedAt = time.Now()
+	m.stage = 1
 	if m.scan {
 		m.state = "scanning"
 	} else {
@@ -329,6 +357,19 @@ func (m *tuiModel) startTunnel() {
 	m.addLocalLog("INFO", "initializing OryvexW+ engine", fmt.Sprintf("mode=%s  region=%s", m.modeDisplay(), m.country))
 
 	go func() {
+		defer close(doneCh)
+		// Wait cleanly for any previous tunnel/datastore shutdown before starting.
+		if prevDone != nil {
+			select {
+			case <-prevDone:
+			case <-time.After(4 * time.Second):
+			case <-tCtx.Done():
+				return
+			}
+		}
+		if tCtx.Err() != nil {
+			return
+		}
 		runErr := app.RunWarp(tCtx, logger, opts)
 		if gen != m.tunnelGen {
 			return
@@ -341,10 +382,12 @@ func (m *tuiModel) startTunnel() {
 	}()
 }
 
-func (m *tuiModel) stopTunnel(logIt bool) {
+func (m *tuiModel) stopTunnel(logIt bool) chan struct{} {
+	prevDone := m.tunnelDone
 	if m.tunnelCancel != nil {
 		m.tunnelCancel()
 		m.tunnelCancel = nil
+		m.tunnelDone = nil
 		if logIt {
 			m.addLocalLog("INFO", "tunnel disconnected", "")
 		}
@@ -356,8 +399,10 @@ func (m *tuiModel) stopTunnel(logIt bool) {
 		}
 	}
 	m.state = "disconnected"
+	m.stage = 0
 	m.endpoint = ""
 	m.connectedAt = time.Time{}
+	return prevDone
 }
 
 func (m *tuiModel) modeDisplay() string {
@@ -420,14 +465,23 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case stateHintMsg:
+	case stageMsg:
 		if m.state != "connected" && m.state != "disconnected" {
-			m.state = string(msg)
+			if msg.stage > m.stage {
+				m.stage = msg.stage
+			}
+			if msg.state != "" {
+				m.state = msg.state
+			}
+			if msg.endpoint != "" {
+				m.endpoint = msg.endpoint
+			}
 		}
 		return m, nil
 
 	case connectedMsg:
 		m.state = "connected"
+		m.stage = 4
 		m.endpoint = msg.Endpoint
 		if msg.Country != "" {
 			m.country = msg.Country
@@ -445,6 +499,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tunnelErrMsg:
 		m.state = "error"
+		m.stage = 0
 		m.lastError = msg.err.Error()
 		m.connectedAt = time.Time{}
 		if m.sysProxy && sysProxySupported() {
@@ -456,6 +511,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tunnelEndMsg:
 		if m.state != "error" {
 			m.state = "disconnected"
+			m.stage = 0
 		}
 		m.connectedAt = time.Time{}
 		return m, nil
@@ -479,7 +535,6 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 
-		// Country picker modal input handling
 		if m.pickerOpen {
 			items := m.filteredCountries()
 			switch key {
@@ -497,11 +552,16 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case "enter":
 				if len(items) > 0 && m.pickerCursor < len(items) {
-					m.country = items[m.pickerCursor]
-					m.mode = "cfon"
+					picked := items[m.pickerCursor]
 					m.pickerOpen = false
 					m.pickerQuery = ""
 					m.pickerCursor = 0
+					if picked == m.country && m.mode == "cfon" && (m.state == "connected" || m.state == "connecting" || m.state == "scanning") {
+						m.addLocalLog("INFO", "already targeting selected region", "country="+countryLabel(picked))
+						return m, nil
+					}
+					m.country = picked
+					m.mode = "cfon"
 					m.addLocalLog("INFO", "switched exit region", "country="+countryLabel(m.country))
 					m.startTunnel()
 				}
@@ -609,68 +669,126 @@ func formatUptime(since time.Time) string {
 	return fmt.Sprintf("%02d:%02d:%02d", h, min, sec)
 }
 
+func renderTitledBox(title, rightBadge, content string, width int, borderCol lipgloss.Color) string {
+	innerW := width - 2
+	if innerW < 10 {
+		innerW = 10
+	}
+	bStyle := lipgloss.NewStyle().Foreground(borderCol)
+	tStyled := lipgloss.NewStyle().Foreground(colSubtle).Bold(true).Render(" " + title + " ")
+	rStyled := ""
+	if rightBadge != "" {
+		rStyled = " " + rightBadge + " "
+	}
+	fillLen := innerW - 1 - lipgloss.Width(tStyled) - lipgloss.Width(rStyled)
+	if fillLen < 1 {
+		fillLen = 1
+	}
+	topLine := bStyle.Render("╭─") + tStyled + bStyle.Render(strings.Repeat("─", fillLen)) + rStyled + bStyle.Render("╮")
+	botLine := bStyle.Render("╰" + strings.Repeat("─", innerW) + "╯")
+
+	bodyLines := strings.Split(content, "\n")
+	var out []string
+	out = append(out, topLine)
+	for _, ln := range bodyLines {
+		pad := innerW - 2 - lipgloss.Width(ln)
+		if pad < 0 {
+			pad = 0
+		}
+		out = append(out, bStyle.Render("│")+" "+ln+strings.Repeat(" ", pad)+" "+bStyle.Render("│"))
+	}
+	out = append(out, botLine)
+	return strings.Join(out, "\n")
+}
+
 func (m *tuiModel) renderHeader(w int) string {
-	brand := lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render("◈ ORYVEXW+")
-	ver := lipgloss.NewStyle().Foreground(colIndigo).Bold(true).Render(resolvedVersion())
-	sub := lipgloss.NewStyle().Foreground(colMuted).Render("WARP+ & Psiphon Anti-Censorship")
+	brand := lipgloss.NewStyle().
+		Foreground(colAccent).Background(colAccentBg).Bold(true).
+		Padding(0, 1).
+		Render("◈ ORYVEXW+")
+	ver := lipgloss.NewStyle().Foreground(colIndigo).Bold(true).Render(" " + resolvedVersion())
+	sub := lipgloss.NewStyle().Foreground(colMuted).Render("WARP+ & Psiphon")
+
+	elapsed := ""
+	if !m.startedAt.IsZero() && (m.state == "scanning" || m.state == "connecting") {
+		elapsed = fmt.Sprintf(" · %ds", int(time.Since(m.startedAt).Seconds()))
+	}
 
 	var statusPill string
 	switch m.state {
 	case "connected":
 		statusPill = lipgloss.NewStyle().
-			Foreground(colGreen).Bold(true).
+			Foreground(colGreen).Background(colGreenBg).Bold(true).Padding(0, 1).
 			Render("● CONNECTED  " + formatUptime(m.connectedAt))
 	case "scanning":
 		statusPill = lipgloss.NewStyle().
-			Foreground(colAmber).Bold(true).
-			Render(spinnerFrames[m.spinIdx] + " SCANNING CLEAN IP")
+			Foreground(colAmber).Background(colAmberBg).Bold(true).Padding(0, 1).
+			Render(spinnerFrames[m.spinIdx] + " SCANNING" + elapsed)
 	case "connecting":
 		statusPill = lipgloss.NewStyle().
-			Foreground(colAccent).Bold(true).
-			Render(spinnerFrames[m.spinIdx] + " CONNECTING")
+			Foreground(colAccent).Background(colAccentBg).Bold(true).Padding(0, 1).
+			Render(spinnerFrames[m.spinIdx] + " CONNECTING" + elapsed)
 	case "error":
 		statusPill = lipgloss.NewStyle().
-			Foreground(colRed).Bold(true).
-			Render("✕ CONNECTION ERROR")
+			Foreground(colRed).Background(colRedBg).Bold(true).Padding(0, 1).
+			Render("✕ ERROR")
 	default:
 		statusPill = lipgloss.NewStyle().
-			Foreground(colMuted).Bold(true).
+			Foreground(colMuted).Background(colKeyBg).Bold(true).Padding(0, 1).
 			Render("○ STANDBY")
 	}
 
-	left := brand + " " + ver
+	left := brand + ver
 	if w >= 72 {
 		left += "  " + lipgloss.NewStyle().Foreground(colBorder).Render("│") + "  " + sub
 	}
-	gap := w - 4 - lipgloss.Width(left) - lipgloss.Width(statusPill)
+	gap := w - 2 - lipgloss.Width(left) - lipgloss.Width(statusPill)
 	if gap < 1 {
 		gap = 1
 	}
+	topRow := " " + left + strings.Repeat(" ", gap) + statusPill
 
-	borderCol := colBorder
-	if m.state == "connected" {
-		borderCol = colGreen
-	} else if m.state == "scanning" || m.state == "connecting" {
-		borderCol = colAccent
-	} else if m.state == "error" {
-		borderCol = colRed
+	// Live 4-step pipeline bar
+	stepNode := func(idx int, label string) string {
+		switch {
+		case m.stage > idx || m.state == "connected":
+			return lipgloss.NewStyle().Foreground(colGreen).Bold(true).Render("✓ " + label)
+		case m.stage == idx && (m.state == "scanning" || m.state == "connecting"):
+			return lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(spinnerFrames[m.spinIdx] + " " + label)
+		default:
+			return lipgloss.NewStyle().Foreground(colMuted).Render("○ " + label)
+		}
 	}
+	connLine := func(done bool) string {
+		if done {
+			return lipgloss.NewStyle().Foreground(colGreen).Render(" ━━ ")
+		}
+		return lipgloss.NewStyle().Foreground(colBorder).Render(" ── ")
+	}
+	hop3 := "Direct"
+	if m.mode == "cfon" {
+		hop3 = "Psiphon " + m.country
+	} else if m.mode == "gool" {
+		hop3 = "WARP-in-WARP"
+	}
+	pipeline := "  " +
+		stepNode(1, "Identity") +
+		connLine(m.stage > 1 || m.state == "connected") +
+		stepNode(2, "WARP Edge") +
+		connLine(m.stage > 2 || m.state == "connected") +
+		stepNode(3, hop3) +
+		connLine(m.state == "connected") +
+		stepNode(4, "Proxy Ready")
 
-	return lipgloss.NewStyle().
-		Width(w - 2).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(borderCol).
-		Padding(0, 1).
-		Render(left + strings.Repeat(" ", gap) + statusPill)
+	return topRow + "\n" + pipeline
 }
 
 func (m *tuiModel) renderCards(w int) string {
-	lbl := lipgloss.NewStyle().Foreground(colMuted).Width(10)
+	lbl := lipgloss.NewStyle().Foreground(colMuted).Width(11)
 	valWhite := lipgloss.NewStyle().Foreground(colText).Bold(true)
 	valCyan := lipgloss.NewStyle().Foreground(colAccent).Bold(true)
 	valGreen := lipgloss.NewStyle().Foreground(colGreen).Bold(true)
 	valMuted := lipgloss.NewStyle().Foreground(colSubtle)
-	titleStyle := lipgloss.NewStyle().Foreground(colSubtle).Bold(true)
 
 	regionTxt := "Nearest Edge"
 	if m.mode == "cfon" {
@@ -680,7 +798,7 @@ func (m *tuiModel) renderCards(w int) string {
 	if m.endpoint != "" {
 		edgeTxt = m.endpoint
 	} else if m.state == "scanning" {
-		edgeTxt = "scanning..."
+		edgeTxt = "scanning clean IPs..."
 	}
 	scanTxt := valMuted.Render("OFF")
 	if m.scan {
@@ -688,7 +806,6 @@ func (m *tuiModel) renderCards(w int) string {
 	}
 
 	leftContent := strings.Join([]string{
-		titleStyle.Render("TUNNEL"),
 		lbl.Render("Mode") + valWhite.Render(m.modeDisplay()),
 		lbl.Render("Region") + valCyan.Render(regionTxt),
 		lbl.Render("WARP Edge") + valWhite.Render(edgeTxt),
@@ -701,7 +818,7 @@ func (m *tuiModel) renderCards(w int) string {
 	}
 	sysProxyVal := valMuted.Render("DISABLED")
 	if !sysProxySupported() {
-		sysProxyVal = valMuted.Render("N/A (Windows only)")
+		sysProxyVal = valMuted.Render("Windows only")
 	} else if m.sysProxy {
 		if m.state == "connected" {
 			sysProxyVal = valGreen.Render("ACTIVE (Windows)")
@@ -710,54 +827,50 @@ func (m *tuiModel) renderCards(w int) string {
 		}
 	}
 
+	statusNote := valMuted.Render("Waiting for tunnel")
+	if m.state == "connected" {
+		statusNote = valGreen.Render("Ready for traffic")
+	} else if m.state == "error" {
+		statusNote = lipgloss.NewStyle().Foreground(colRed).Render("Press [r] to retry")
+	}
+
 	rightContent := strings.Join([]string{
-		titleStyle.Render("LOCAL PROXY"),
 		lbl.Render("SOCKS5") + proxyVal,
 		lbl.Render("SysProxy") + sysProxyVal,
 		lbl.Render("DNS") + valWhite.Render(m.dns),
-		lbl.Render("Status") + func() string {
-			if m.state == "connected" {
-				return valGreen.Render("Ready for traffic")
-			}
-			if m.lastError != "" {
-				return lipgloss.NewStyle().Foreground(colRed).Render("Press [r] to retry")
-			}
-			return valMuted.Render("Waiting for tunnel")
-		}(),
+		lbl.Render("Status") + statusNote,
 	}, "\n")
 
-	if w < 76 {
-		cardStyle := lipgloss.NewStyle().
-			Width(w - 2).
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colBorder).
-			Padding(0, 1)
-		return lipgloss.JoinVertical(lipgloss.Left, cardStyle.Render(leftContent), cardStyle.Render(rightContent))
+	leftBorder := colBorder
+	rightBorder := colBorder
+	if m.state == "connected" {
+		leftBorder = colGreen
+		rightBorder = colGreen
+	} else if m.state == "scanning" || m.state == "connecting" {
+		leftBorder = colAccent
 	}
 
-	halfW := (w - 5) / 2
-	rightW := (w - 5) - halfW
-	leftCard := lipgloss.NewStyle().
-		Width(halfW).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(colBorder).
-		Padding(0, 1).
-		Render(leftContent)
-	rightCard := lipgloss.NewStyle().
-		Width(rightW).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(colBorder).
-		Padding(0, 1).
-		Render(rightContent)
+	if w < 76 {
+		return lipgloss.JoinVertical(lipgloss.Left,
+			renderTitledBox("TUNNEL", "", leftContent, w, leftBorder),
+			renderTitledBox("LOCAL PROXY", "", rightContent, w, rightBorder),
+		)
+	}
 
-	return lipgloss.JoinHorizontal(lipgloss.Top, leftCard, " ", rightCard)
+	halfW := (w - 1) / 2
+	rightW := w - 1 - halfW
+	return lipgloss.JoinHorizontal(lipgloss.Top,
+		renderTitledBox("TUNNEL", "", leftContent, halfW, leftBorder),
+		" ",
+		renderTitledBox("LOCAL PROXY", "", rightContent, rightW, rightBorder),
+	)
 }
 
 func (m *tuiModel) renderLogs(w, maxRows int) string {
 	if maxRows < 4 {
 		maxRows = 4
 	}
-	innerRows := maxRows - 3 // border + title line
+	innerRows := maxRows - 2
 	if innerRows < 1 {
 		innerRows = 1
 	}
@@ -776,18 +889,13 @@ func (m *tuiModel) renderLogs(w, maxRows int) string {
 		start = 0
 	}
 
-	scrollTag := lipgloss.NewStyle().Foreground(colGreen).Render("● LIVE")
+	scrollTag := lipgloss.NewStyle().Foreground(colGreen).Bold(true).Render("● LIVE")
 	if m.scrollOffset > 0 {
-		scrollTag = lipgloss.NewStyle().Foreground(colAmber).Render(fmt.Sprintf("↑ +%d", m.scrollOffset))
+		scrollTag = lipgloss.NewStyle().Foreground(colAmber).Bold(true).Render(fmt.Sprintf("↑ +%d", m.scrollOffset))
 	}
-	headerLeft := lipgloss.NewStyle().Foreground(colSubtle).Bold(true).Render("ACTIVITY")
-	headerGap := (w - 6) - lipgloss.Width(headerLeft) - lipgloss.Width(scrollTag)
-	if headerGap < 1 {
-		headerGap = 1
-	}
-	lines := []string{headerLeft + strings.Repeat(" ", headerGap) + scrollTag}
 
-	maxLineW := w - 6
+	maxLineW := w - 4
+	var lines []string
 	for i := start; i < end; i++ {
 		e := m.logs[i]
 		ts := lipgloss.NewStyle().Foreground(colMuted).Render(e.Time)
@@ -807,8 +915,7 @@ func (m *tuiModel) renderLogs(w, maxRows int) string {
 		if e.Meta != "" {
 			line += "  " + lipgloss.NewStyle().Foreground(colMuted).Render(e.Meta)
 		}
-		if lipgloss.Width(line) > maxLineW && maxLineW > 12 {
-			// Truncate raw message gracefully for narrow windows
+		if lipgloss.Width(line) > maxLineW && maxLineW > 18 {
 			plain := e.Message
 			if e.Meta != "" {
 				plain += "  " + e.Meta
@@ -821,40 +928,33 @@ func (m *tuiModel) renderLogs(w, maxRows int) string {
 		}
 		lines = append(lines, line)
 	}
-	for len(lines) < innerRows+1 {
+	for len(lines) < innerRows {
 		lines = append(lines, "")
 	}
 
-	return lipgloss.NewStyle().
-		Width(w - 2).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(colBorder).
-		Padding(0, 1).
-		Render(strings.Join(lines, "\n"))
+	return renderTitledBox("ACTIVITY LOG", scrollTag, strings.Join(lines, "\n"), w, colBorder)
 }
 
 func (m *tuiModel) renderFooter(w int) string {
 	k := func(key, label string) string {
-		return lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(key) +
-			" " + lipgloss.NewStyle().Foreground(colMuted).Render(label)
+		capStyle := lipgloss.NewStyle().Foreground(colAccent).Background(colKeyBg).Bold(true).Padding(0, 1)
+		return capStyle.Render(key) + " " + lipgloss.NewStyle().Foreground(colMuted).Render(label)
 	}
 	connLabel := "stop"
 	if m.state == "disconnected" || m.state == "error" {
-		connLabel = "connect"
+		connLabel = "start"
 	}
 	items := []string{
 		k("space", connLabel),
 		k("c", "country"),
 		k("m", "mode"),
 		k("s", "scan"),
-		k("p", "sys-proxy"),
-		k("r", "reconnect"),
+		k("p", "proxy"),
+		k("r", "retry"),
 		k("l", "clear"),
 		k("q", "quit"),
 	}
-	sep := lipgloss.NewStyle().Foreground(colBorder).Render(" · ")
-	bar := strings.Join(items, sep)
-	return lipgloss.NewStyle().Width(w).Padding(0, 1).Render(bar)
+	return " " + strings.Join(items, " ")
 }
 
 func (m *tuiModel) renderCountryPicker(w, h int) string {
@@ -941,11 +1041,11 @@ func (m *tuiModel) renderCountryPicker(w, h int) string {
 func (m *tuiModel) View() string {
 	w := m.width
 	h := m.height
-	if w < 40 {
-		w = 40
+	if w < 44 {
+		w = 44
 	}
-	if h < 14 {
-		h = 14
+	if h < 16 {
+		h = 16
 	}
 
 	if m.pickerOpen {
@@ -956,14 +1056,14 @@ func (m *tuiModel) View() string {
 	cards := m.renderCards(w)
 	footer := m.renderFooter(w)
 
-	usedH := lipgloss.Height(header) + lipgloss.Height(cards) + lipgloss.Height(footer) + 1
+	usedH := lipgloss.Height(header) + lipgloss.Height(cards) + lipgloss.Height(footer) + 2
 	logH := h - usedH
 	if logH < 5 {
 		logH = 5
 	}
 	logsPanel := m.renderLogs(w, logH)
 
-	return lipgloss.JoinVertical(lipgloss.Left, header, cards, logsPanel, footer)
+	return lipgloss.JoinVertical(lipgloss.Left, header, "", cards, logsPanel, footer)
 }
 
 func runInteractiveTUI(ctx context.Context, cfg *rootConfig) error {
