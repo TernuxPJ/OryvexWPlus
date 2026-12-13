@@ -234,7 +234,7 @@ func RunPsiphonBootstrap(ctx context.Context, l *slog.Logger, dir string, localS
 	}
 	config := psiphon.Config{
 		EgressRegion:                                 "",
-		ListenInterface:                              "127.0.0.1",
+		ListenInterface:                              "",
 		LocalSocksProxyPort:                          int(localSocksAddr.Port()),
 		DisableLocalHTTPProxy:                        true,
 		PropagationChannelId:                         "FFFFFFFFFFFFFFFF",
