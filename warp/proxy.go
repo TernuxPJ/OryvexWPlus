@@ -92,9 +92,9 @@ func dialSOCKS4(ctx context.Context, proxyAddr, userID, targetAddr string, socks
 	return conn, nil
 }
 
-// NewWarpAPIWithProxyURL creates a WarpAPI client routed through a user-supplied
+// NewHTTPClientWithProxyURL creates a generic *http.Client routed through a user-supplied
 // SOCKS5, SOCKS4/SOCKS4a, HTTP, or HTTPS proxy URL (bare host:port defaults to socks5://).
-func NewWarpAPIWithProxyURL(l *slog.Logger, rawProxy string) (*WarpAPI, error) {
+func NewHTTPClientWithProxyURL(rawProxy string) (*http.Client, error) {
 	rawProxy = strings.TrimSpace(rawProxy)
 	if rawProxy == "" {
 		return nil, fmt.Errorf("empty proxy URL")
@@ -113,10 +113,9 @@ func NewWarpAPIWithProxyURL(l *slog.Logger, rawProxy string) (*WarpAPI, error) {
 	scheme := strings.ToLower(u.Scheme)
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
-			ServerName: "api.cloudflareclient.com",
 			MinVersion: tls.VersionTLS12,
 		},
-		ResponseHeaderTimeout: 15 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
 	}
 
 	switch scheme {
@@ -151,11 +150,21 @@ func NewWarpAPIWithProxyURL(l *slog.Logger, rawProxy string) (*WarpAPI, error) {
 		return nil, fmt.Errorf("unsupported proxy scheme %q (supported: socks5, socks4, socks4a, http, https)", scheme)
 	}
 
+	return &http.Client{
+		Transport: transport,
+		Timeout:   45 * time.Second,
+	}, nil
+}
+
+// NewWarpAPIWithProxyURL creates a WarpAPI client routed through a user-supplied
+// SOCKS5, SOCKS4/SOCKS4a, HTTP, or HTTPS proxy URL (bare host:port defaults to socks5://).
+func NewWarpAPIWithProxyURL(l *slog.Logger, rawProxy string) (*WarpAPI, error) {
+	client, err := NewHTTPClientWithProxyURL(rawProxy)
+	if err != nil {
+		return nil, err
+	}
 	return &WarpAPI{
-		l: l,
-		client: &http.Client{
-			Transport: transport,
-			Timeout:   35 * time.Second,
-		},
+		l:      l,
+		client: client,
 	}, nil
 }

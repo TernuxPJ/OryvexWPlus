@@ -508,7 +508,7 @@ func runWarpWithPsiphon(ctx context.Context, l *slog.Logger, opts WarpOptions, e
 		return err
 	}
 
-	err = psiphon.RunPsiphon(ctx, l.With("subsystem", "psiphon"), warpBind, opts.CacheDir, opts.Bind, opts.Psiphon.Country, opts.PsiphonTimeout)
+	err = psiphon.RunPsiphon(ctx, l.With("subsystem", "psiphon"), warpBind, opts.CacheDir, opts.Bind, opts.Psiphon.Country, opts.PsiphonTimeout, opts.Proxy)
 	if err != nil {
 		return fmt.Errorf("unable to run psiphon: %w", err)
 	}

@@ -1,6 +1,7 @@
 package psiphon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,9 @@ import (
 	"time"
 
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
+	"github.com/TernuxPJ/OryvexWPlus/warp"
 )
 
 // Countries lists supported Psiphon egress regions; DE (Germany) is the default first entry.
@@ -77,7 +81,7 @@ func waitPreviousShutdown(ctx context.Context) {
 	}
 }
 
-func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) error {
+func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config, proxyURL string) error {
 	waitPreviousShutdown(ctx)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -135,6 +139,12 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 		return err
 	}
 
+	if proxyURL != "" {
+		if err := prefetchServerListViaProxy(controllerCtx, l, config, proxyURL); err != nil {
+			l.Warn("could not pre-fetch Psiphon server list via proxy; continuing with datastore", "err", err)
+		}
+	}
+
 	controller, err := psiphon.NewController(config)
 	if err != nil {
 		cancel()
@@ -179,7 +189,7 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 	}
 }
 
-func RunPsiphon(ctx context.Context, l *slog.Logger, wgBind netip.AddrPort, dir string, localSocksAddr netip.AddrPort, country string, timeoutSec int) error {
+func RunPsiphon(ctx context.Context, l *slog.Logger, wgBind netip.AddrPort, dir string, localSocksAddr netip.AddrPort, country string, timeoutSec int, proxyURL string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("unable to create psiphon cache dir: %w", err)
 	}
@@ -215,7 +225,7 @@ func RunPsiphon(ctx context.Context, l *slog.Logger, wgBind netip.AddrPort, dir 
 	}
 
 	l.Info("establishing Psiphon tunnel", "region", country)
-	if err := StartTunnel(ctx, l, &config); err != nil {
+	if err := StartTunnel(ctx, l, &config, proxyURL); err != nil {
 		return fmt.Errorf("unable to start psiphon: %w", err)
 	}
 	l.Info("Psiphon tunnel connected", "region", country)
@@ -252,9 +262,48 @@ func RunPsiphonBootstrap(ctx context.Context, l *slog.Logger, dir string, localS
 		MigrateRemoteServerListDownloadFilename:      filepath.Join(dir, "server_list_compressed"),
 	}
 	l.Info("establishing temporary Psiphon bootstrap tunnel for WARP registration")
-	if err := StartTunnel(ctx, l, &config); err != nil {
+	if err := StartTunnel(ctx, l, &config, ""); err != nil {
 		return fmt.Errorf("psiphon bootstrap failed: %w", err)
 	}
 	l.Info("Psiphon bootstrap tunnel connected")
+	return nil
+}
+
+func prefetchServerListViaProxy(ctx context.Context, l *slog.Logger, config *psiphon.Config, proxyURL string) error {
+	l.Info("fetching Psiphon server list via custom proxy", "proxy", proxyURL)
+	client, err := warp.NewHTTPClientWithProxyURL(proxyURL)
+	if err != nil {
+		return err
+	}
+	fetchURL := "https://s3.amazonaws.com/psiphon/web/mjr4-p23r-puwl/server_list_compressed"
+	resp, err := client.Get(fetchURL)
+	if err != nil {
+		return fmt.Errorf("fetch s3 server list: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("fetch s3 server list status: %s", resp.Status)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read s3 server list: %w", err)
+	}
+	reader, err := common.NewAuthenticatedDataPackageReader(bytes.NewReader(body), config.RemoteServerListSignaturePublicKey)
+	if err != nil {
+		return fmt.Errorf("verify s3 server list: %w", err)
+	}
+	if err := psiphon.StreamingStoreServerEntries(
+		ctx,
+		config,
+		protocol.NewStreamingServerEntryDecoder(
+			reader,
+			common.GetCurrentTimestamp(),
+			protocol.SERVER_ENTRY_SOURCE_REMOTE,
+		),
+		true,
+	); err != nil {
+		return fmt.Errorf("store s3 server entries: %w", err)
+	}
+	l.Info("imported Psiphon server list via proxy", "bytes", len(body))
 	return nil
 }
