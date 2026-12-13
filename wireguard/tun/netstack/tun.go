@@ -18,6 +18,7 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"sync"
 	"strings"
 	"syscall"
 	"time"
@@ -40,6 +41,7 @@ import (
 )
 
 type netTun struct {
+	closeOnce      sync.Once
 	ep             *channel.Endpoint
 	stack          *stack.Stack
 	events         chan tun.Event
@@ -166,17 +168,19 @@ func (tun *netTun) WriteNotify() {
 }
 
 func (tun *netTun) Close() error {
-	tun.stack.RemoveNIC(1)
+	tun.closeOnce.Do(func() {
+		tun.stack.RemoveNIC(1)
 
-	if tun.events != nil {
-		close(tun.events)
-	}
+		if tun.events != nil {
+			close(tun.events)
+		}
 
-	tun.ep.Close()
+		tun.ep.Close()
 
-	if tun.incomingPacket != nil {
-		close(tun.incomingPacket)
-	}
+		if tun.incomingPacket != nil {
+			close(tun.incomingPacket)
+		}
+	})
 
 	return nil
 }

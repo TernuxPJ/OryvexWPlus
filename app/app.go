@@ -185,7 +185,6 @@ func connectFirstWorkingEndpoint(
 			if err := usermodeTunTest(ctx, l, tnet, opts.TestURL); err != nil {
 				dev.BindClose()
 				dev.Close()
-				_ = tunDev.Close()
 				lastErr = err
 				l.Warn("endpoint test failed, rotating", "endpoint", ep, "trick", t, "err", err)
 				continue
@@ -242,7 +241,6 @@ func runWireguard(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
 		if werr != nil {
 			dev.BindClose()
 			dev.Close()
-			_ = tunDev.Close()
 			continue
 		}
 		break
@@ -368,7 +366,6 @@ func runWarpInWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoi
 	if err := usermodeTunTest(ctx, l, tnet2, opts.TestURL); err != nil {
 		dev2.BindClose()
 		dev2.Close()
-		_ = tunDev.Close()
 		return err
 	}
 
