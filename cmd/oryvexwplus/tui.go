@@ -138,6 +138,8 @@ func (h *tuiSlogHandler) Handle(_ context.Context, r slog.Record) error {
 		low := strings.ToLower(r.Message)
 		if strings.Contains(low, "successful") ||
 			strings.Contains(low, "established") ||
+			strings.Contains(low, "connected") ||
+			strings.Contains(low, "recovered") ||
 			strings.Contains(low, "serving") ||
 			strings.Contains(low, "migrated") {
 			lvl = "OK"
@@ -170,9 +172,9 @@ func (h *tuiSlogHandler) Handle(_ context.Context, r slog.Record) error {
 		h.send(stageMsg{stage: 2, state: "scanning"})
 	case strings.Contains(low, "scanner mode") || strings.Contains(low, "fresh endpoint scan"):
 		h.send(stageMsg{stage: 2, state: "scanning"})
-	case strings.Contains(low, "selected warp endpoints") || strings.Contains(low, "connecting to warp"):
+	case strings.Contains(low, "clean warp endpoints") || strings.Contains(low, "connecting warp edge"):
 		h.send(stageMsg{stage: 2, state: "connecting", endpoint: foundEndpoint})
-	case strings.Contains(low, "starting psiphon") || strings.Contains(low, "negotiating psiphon"):
+	case strings.Contains(low, "establishing psiphon") || strings.Contains(low, "starting psiphon"):
 		h.send(stageMsg{stage: 3, state: "connecting"})
 	}
 

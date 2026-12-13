@@ -83,6 +83,15 @@ func RunWarp(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		sessionCtx, sessionCancel := context.WithCancel(ctx)
+		stalled := make(chan struct{}, 1)
+		onStall := func() {
+			select {
+			case stalled <- struct{}{}:
+			default:
+			}
+			sessionCancel()
+		}
 
 		endpoints := []string{opts.Endpoint}
 		if opts.Scan != nil {
@@ -112,23 +121,35 @@ func RunWarp(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
 			}
 		}
 
-		l.Info("selected warp endpoints", "count", len(endpoints), "primary", endpoints[0])
+		l.Info("clean WARP endpoints ready", "count", len(endpoints), "primary", endpoints[0])
 
 		switch {
 		case opts.Psiphon != nil:
-			l.Info("starting Psiphon (cfon) tunnel", "country", opts.Psiphon.Country)
-			lastErr = runWarpWithPsiphon(ctx, l, opts, endpoints)
+			l.Info("launching WARP+ -> Psiphon pipeline", "region", opts.Psiphon.Country)
+			lastErr = runWarpWithPsiphon(sessionCtx, l, opts, endpoints, onStall)
 		case opts.Gool:
 			l.Info("starting WARP-in-WARP (gool) tunnel")
-			lastErr = runWarpInWarp(ctx, l, opts, endpoints)
+			lastErr = runWarpInWarp(sessionCtx, l, opts, endpoints)
 		default:
 			l.Info("starting WARP+ tunnel")
-			lastErr = runWarp(ctx, l, opts, endpoints)
+			lastErr = runWarp(sessionCtx, l, opts, endpoints, onStall)
 		}
 
 		if lastErr == nil {
+			// Monitor for watchdog stall signal; if triggered, seamlessly re-enter failover loop.
+			go func() {
+				select {
+				case <-stalled:
+					if ctx.Err() == nil {
+						_ = RunWarp(ctx, l, opts)
+					}
+				case <-ctx.Done():
+					sessionCancel()
+				}
+			}()
 			return nil
 		}
+		sessionCancel()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -194,7 +215,7 @@ func connectFirstWorkingEndpoint(
 			if ctx.Err() != nil {
 				return nil, nil, "", ctx.Err()
 			}
-			l.Info("connecting to WARP endpoint", "endpoint", ep, "attempt", fmt.Sprintf("%d/%d", idx+1, len(endpoints)), "trick", t)
+			l.Info("connecting WARP edge", "endpoint", ep, "try", fmt.Sprintf("%d/%d", idx+1, len(endpoints)), "trick", t)
 
 			tunDev, tnet, err := netstack.CreateNetTUN(conf.Interface.Addresses, conf.Interface.DNS, conf.Interface.MTU)
 			if err != nil {
@@ -214,7 +235,7 @@ func connectFirstWorkingEndpoint(
 				dev.BindClose()
 				dev.Close()
 				lastErr = err
-				l.Warn("endpoint test failed, rotating", "endpoint", ep, "trick", t, "err", err)
+				l.Warn("WARP edge test failed, rotating", "endpoint", ep, "trick", t)
 				continue
 			}
 
@@ -244,8 +265,9 @@ func attachDeviceCleanup(ctx context.Context, dev *device.Device) {
 // watchTunnelHealth periodically checks WARP connectivity and cancels sessionCancel after
 // 3 consecutive failures so RunWarp can automatically re-scan and heal the tunnel.
 func watchTunnelHealth(ctx context.Context, l *slog.Logger, tnet *netstack.Net, testURL string, onStall func()) {
-	ticker := time.NewTicker(25 * time.Second)
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	silentLog := slog.New(slog.DiscardHandler)
 	consecutiveFails := 0
 	for {
 		select {
@@ -253,20 +275,23 @@ func watchTunnelHealth(ctx context.Context, l *slog.Logger, tnet *netstack.Net, 
 			return
 		case <-ticker.C:
 			probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			err := usermodeTunTest(probeCtx, l.With("probe", "keepalive"), tnet, testURL)
+			err := usermodeTunTest(probeCtx, silentLog, tnet, testURL)
 			cancel()
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
 				consecutiveFails++
-				l.Warn("tunnel health probe failed", "failures", consecutiveFails, "err", err)
+				l.Warn("keepalive probe missed", "misses", fmt.Sprintf("%d/3", consecutiveFails))
 				if consecutiveFails >= 3 {
-					l.Warn("tunnel stalled, triggering automatic failover reconnect")
+					l.Warn("tunnel stalled — auto-healing with fresh endpoint...")
 					onStall()
 					return
 				}
 			} else {
+				if consecutiveFails > 0 {
+					l.Info("tunnel health recovered")
+				}
 				consecutiveFails = 0
 			}
 		}
@@ -346,7 +371,7 @@ func runWireguard(ctx context.Context, l *slog.Logger, opts WarpOptions) error {
 	return nil
 }
 
-func runWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoints []string) error {
+func runWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoints []string, onStall func()) error {
 	ident, err := warp.LoadOrCreateIdentity(l, path.Join(opts.CacheDir, "primary"), opts.License)
 	if err != nil {
 		l.Error("couldn't load primary warp identity")
@@ -364,6 +389,9 @@ func runWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoints []
 		return err
 	}
 
+	if opts.Watchdog && onStall != nil {
+		go watchTunnelHealth(ctx, l, tnet, opts.TestURL, onStall)
+	}
 	if opts.OnConnected != nil {
 		opts.OnConnected(ConnectedInfo{
 			Mode:     "WARP+",
@@ -460,7 +488,7 @@ func runWarpInWarp(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoi
 	return nil
 }
 
-func runWarpWithPsiphon(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoints []string) error {
+func runWarpWithPsiphon(ctx context.Context, l *slog.Logger, opts WarpOptions, endpoints []string, onStall func()) error {
 	ident, err := warp.LoadOrCreateIdentity(l, path.Join(opts.CacheDir, "primary"), opts.License)
 	if err != nil {
 		l.Error("couldn't load primary warp identity")
@@ -483,10 +511,8 @@ func runWarpWithPsiphon(ctx context.Context, l *slog.Logger, opts WarpOptions, e
 		return fmt.Errorf("unable to run psiphon: %w", err)
 	}
 
-	if opts.Watchdog {
-		go watchTunnelHealth(ctx, l, tnet, opts.TestURL, func() {
-			l.Warn("WARP edge degraded; press [r] or restart if traffic slows")
-		})
+	if opts.Watchdog && onStall != nil {
+		go watchTunnelHealth(ctx, l, tnet, opts.TestURL, onStall)
 	}
 	if opts.OnConnected != nil {
 		opts.OnConnected(ConnectedInfo{

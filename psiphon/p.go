@@ -85,6 +85,7 @@ func StartTunnel(ctx context.Context, l *slog.Logger, config *psiphon.Config) er
 	}
 
 	controllerCtx, cancel := context.WithCancel(ctx)
+	psiphon.SetNoticeWriter(io.Discard)
 	if err := config.Commit(true); err != nil {
 		cancel()
 		return errors.New("config.Commit failed")
@@ -220,10 +221,10 @@ func RunPsiphon(ctx context.Context, l *slog.Logger, wgBind netip.AddrPort, dir 
 		MigrateRemoteServerListDownloadFilename:      filepath.Join(dir, "server_list_compressed"),
 	}
 
-	l.Info("starting Psiphon handshake", "region", country)
+	l.Info("establishing Psiphon tunnel", "region", country)
 	if err := StartTunnel(ctx, l, &config); err != nil {
 		return fmt.Errorf("unable to start psiphon: %w", err)
 	}
-	l.Info("Psiphon tunnel established", "region", country)
+	l.Info("Psiphon tunnel connected", "region", country)
 	return nil
 }

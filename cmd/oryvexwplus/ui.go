@@ -79,6 +79,8 @@ func (h *OryvexHandler) Handle(_ context.Context, r slog.Record) error {
 		msgLower := strings.ToLower(r.Message)
 		if strings.Contains(msgLower, "successful") ||
 			strings.Contains(msgLower, "established") ||
+			strings.Contains(msgLower, "connected") ||
+			strings.Contains(msgLower, "recovered") ||
 			strings.Contains(msgLower, "serving") ||
 			strings.Contains(msgLower, "migrated") {
 			badge = cGreenBold.Sprint("OK  ")
